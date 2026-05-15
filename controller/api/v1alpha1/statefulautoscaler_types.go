@@ -50,25 +50,35 @@ type StatefulAutoscalerSpec struct {
 
 // StatefulAutoscalerStatus defines the observed state of StatefulAutoscaler.
 type StatefulAutoscalerStatus struct {
-	// INSERT ADDITIONAL STATUS FIELD - define observed state of cluster
-	// Important: Run "make" to regenerate code after modifying this file
-
-	// For Kubernetes API conventions, see:
-	// https://github.com/kubernetes/community/blob/master/contributors/devel/sig-architecture/api-conventions.md#typical-status-properties
-
 	// conditions represent the current state of the StatefulAutoscaler resource.
-	// Each condition has a unique type and reflects the status of a specific aspect of the resource.
-	//
-	// Standard condition types include:
-	// - "Available": the resource is fully functional
-	// - "Progressing": the resource is being created or updated
-	// - "Degraded": the resource failed to reach or maintain its desired state
-	//
-	// The status of each condition is one of True, False, or Unknown.
 	// +listType=map
 	// +listMapKey=type
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+
+	// currentReplicas is the current number of replicas of the target deployment.
+	// +optional
+	CurrentReplicas int32 `json:"currentReplicas,omitempty"`
+
+	// desiredReplicas is the desired number of replicas computed by the controller.
+	// +optional
+	DesiredReplicas int32 `json:"desiredReplicas,omitempty"`
+
+	// drainInProgress indicates whether a pod drain is currently in progress.
+	// +optional
+	DrainInProgress bool `json:"drainInProgress,omitempty"`
+
+	// drainingPod is the name of the pod currently being drained.
+	// +optional
+	DrainingPod string `json:"drainingPod,omitempty"`
+
+	// drainingPodIP is the IP of the pod currently being drained.
+	// +optional
+	DrainingPodIP string `json:"drainingPodIP,omitempty"`
+
+	// drainStartTime is when the current drain operation started.
+	// +optional
+	DrainStartTime *metav1.Time `json:"drainStartTime,omitempty"`
 }
 
 // +kubebuilder:object:root=true

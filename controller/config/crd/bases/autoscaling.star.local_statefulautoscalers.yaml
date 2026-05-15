@@ -133,16 +133,8 @@ spec:
             description: status defines the observed state of StatefulAutoscaler
             properties:
               conditions:
-                description: |-
-                  conditions represent the current state of the StatefulAutoscaler resource.
-                  Each condition has a unique type and reflects the status of a specific aspect of the resource.
-
-                  Standard condition types include:
-                  - "Available": the resource is fully functional
-                  - "Progressing": the resource is being created or updated
-                  - "Degraded": the resource failed to reach or maintain its desired state
-
-                  The status of each condition is one of True, False, or Unknown.
+                description: conditions represent the current state of the StatefulAutoscaler
+                  resource.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -201,6 +193,30 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              currentReplicas:
+                description: currentReplicas is the current number of replicas of
+                  the target deployment.
+                format: int32
+                type: integer
+              desiredReplicas:
+                description: desiredReplicas is the desired number of replicas computed
+                  by the controller.
+                format: int32
+                type: integer
+              drainInProgress:
+                description: drainInProgress indicates whether a pod drain is currently
+                  in progress.
+                type: boolean
+              drainStartTime:
+                description: drainStartTime is when the current drain operation started.
+                format: date-time
+                type: string
+              drainingPod:
+                description: drainingPod is the name of the pod currently being drained.
+                type: string
+              drainingPodIP:
+                description: drainingPodIP is the IP of the pod currently being drained.
+                type: string
             type: object
         required:
         - spec

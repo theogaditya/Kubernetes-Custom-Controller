@@ -7,5 +7,9 @@ spec:
   selector:
     app: mqtt-broker
   ports:
-    - port: 1883
+    - name: mqtt
+      port: 1883
       targetPort: 1883
+    - name: metrics
+      port: 8080
+      targetPort: 8080

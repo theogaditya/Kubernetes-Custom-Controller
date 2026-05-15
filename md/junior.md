@@ -1,1355 +1,2028 @@
-# STAR Project — End-to-End Developer Guide
+# STAR Project Intern Guide
 
-> **Audience**: SDE-1 with general software engineering knowledge but minimal Kubernetes experience.
-> **Purpose**: Understand this research project from scratch — what problem it solves, how every experiment works, what was found, and where it is going next.
+> Audience: intern or early learner.
+> Goal: understand the STAR research project deeply enough to explain every phase, read the code, reproduce the experiments, and then implement the MQTT part independently.
 
----
-
-## Table of Contents
-
-1. [Background: What is Kubernetes and Why Does Scaling Matter?](#1-background-what-is-kubernetes-and-why-does-scaling-matter)
-2. [The Core Problem this Project Solves](#2-the-core-problem-this-project-solves)
-3. [Project Structure at a Glance](#3-project-structure-at-a-glance)
-4. [Phase 0 — Base Paper Implementation (The Foundation)](#4-phase-0--base-paper-implementation-the-foundation)
-   - [4.1 KRM Experiment — CPU-based HPA](#41-krm-experiment--cpu-based-hpa)
-   - [4.2 PCM Experiment — Prometheus Custom Metrics HPA](#42-pcm-experiment--prometheus-custom-metrics-hpa)
-   - [4.3 Lessons from the Base Paper](#43-lessons-from-the-base-paper)
-5. [Phase 1 — WebSocket Experiments (The Main Research)](#5-phase-1--websocket-experiments-the-main-research)
-   - [5.1 Shared Infrastructure for All Experiments](#51-shared-infrastructure-for-all-experiments)
-   - [5.2 Experiment A — Baseline: Does HPA Even Work for WebSockets?](#52-experiment-a--baseline-does-hpa-even-work-for-websockets)
-   - [5.3 Experiment B1 — Cyclic Churn: Over-Provisioning Trap](#53-experiment-b1--cyclic-churn-over-provisioning-trap)
-   - [5.4 Experiment B2 (Extended LOW) — The Experimental Wander *(not in the paper)*](#54-experiment-b2-extended-low--the-experimental-wander-not-in-the-paper)
-   - [5.5 Experiment B2 (Instrumented) — Quantifying the Reconnection Storm](#55-experiment-b2-instrumented--quantifying-the-reconnection-storm)
-   - [5.6 Experiment B3 — The Fatal Flaw (Control Baseline)](#56-experiment-b3--the-fatal-flaw-control-baseline)
-   - [5.7 Experiment C — The Custom StatefulAutoscaler (The Solution)](#57-experiment-c--the-custom-statefulautoscaler-the-solution)
-   - [5.8 Experiment D — HPA with Custom Connection-Count Metric (Baseline)](#58-experiment-d--hpa-with-custom-connection-count-metric-baseline)
-   - [5.9 Experiment E — KEDA Baseline](#59-experiment-e--keda-baseline)
-   - [5.10 Failure Mode Experiments — Where the System Breaks](#510-failure-mode-experiments--where-the-system-breaks)
-6. [The Custom Controller — Architecture Deep Dive](#6-the-custom-controller--architecture-deep-dive)
-7. [Phase 2 — MQTT Experiments (Future Work)](#7-phase-2--mqtt-experiments-future-work)
-8. [Edge Cases and Caveats](#8-edge-cases-and-caveats)
-9. [Summary Evidence Chain](#9-summary-evidence-chain)
-10. [Key Numbers Across All Experiments](#10-key-numbers-across-all-experiments)
-11. [Glossary](#11-glossary)
+This guide is intentionally slower than a normal engineering README. It teaches the missing prerequisites before each phase, then explains the actual project idea from basic to advanced. Do not rush it. The project is not just "Kubernetes scaling"; it is about why the default scaling idea breaks when the workload holds long-lived connections.
 
 ---
 
-## 1. Background: What is Kubernetes and Why Does Scaling Matter?
+## Navigation Map
 
-### What is Kubernetes?
-
-Imagine you have a web application — a chat server. Thousands of users connect to it. One server (one machine, one process) can only handle so many users at once. When load spikes, you need more servers. When load drops, you want to shut down extra servers to save money.
-
-**Kubernetes** (K8s) is a system that manages running applications across a fleet of machines. Key concepts you need to know:
-
-| Term | Plain English Explanation |
-|------|--------------------------|
-| **Cluster** | The whole fleet of machines Kubernetes manages. Has one "boss" machine (control-plane) and several "worker" machines (nodes). |
-| **Node** | A single machine (physical or virtual) inside the cluster. Think of it as a single server. |
-| **Pod** | The smallest deployable unit in Kubernetes. A pod wraps one (or more) running containers. Think of it as one running instance of your application. |
-| **Deployment** | A Kubernetes object that says "I want N copies of this pod running at all times." It manages creating, destroying and updating pods. |
-| **Service** | A stable network address that routes traffic to whichever pods are healthy. Clients connect to the Service, not directly to a pod. |
-| **Container** | A lightweight package of your app + its runtime (like Docker). Pods contain containers. |
-| **kubectl** | The command-line tool to talk to a Kubernetes cluster. Like `git` for Kubernetes. |
-| **kind** | "Kubernetes IN Docker." Creates a fake multi-node Kubernetes cluster entirely inside Docker containers on your local laptop. Used for local testing. |
-| **HPA (Horizontal Pod Autoscaler)** | A built-in Kubernetes controller that automatically increases or decreases the number of pod replicas based on metrics like CPU usage. |
-| **Prometheus** | An open-source monitoring system that scrapes (collects) metrics from your services on a regular interval and stores them as time-series data. |
-| **Metrics Server** | A lightweight Kubernetes add-on that collects CPU and memory stats from each node and pod, making them available to HPA. |
-| **CRD (Custom Resource Definition)** | A way to extend Kubernetes with your own object types. Like adding a new table to a database schema. |
-| **Operator / Controller** | A program running inside the cluster that watches Kubernetes objects and takes actions (e.g., creates/deletes pods) in response. The "brains" of automation. |
-| **RBAC** | Role-Based Access Control. Controls what a service account (like a controller) is allowed to do inside the cluster. |
-| **SIGTERM / SIGKILL** | Unix signals. `SIGTERM` politely asks a process to shut down (it can clean up). `SIGKILL` forcefully murders the process instantly, no cleanup. |
-| **terminationGracePeriodSeconds** | How long Kubernetes waits after sending `SIGTERM` before escalating to `SIGKILL`. Default = 30 seconds. |
-
-### How Does HPA Work?
-
-```
-Every 15 seconds:
-  HPA asks metrics-server: "What is the average CPU % across all pods?"
-
-  If average CPU > target (e.g., 60%):
-    desired_replicas = ceil(current_replicas * (current_cpu / target_cpu))
-    scale UP deployment
-
-  If average CPU < target AND CPU has been low for > stabilizationWindow:
-    scale DOWN deployment
-```
-
-HPA is reactive — it only responds to what already happened. It does not predict future load.
-
-### What is a WebSocket?
-
-HTTP (normal web requests) works like a phone call you hang up after each sentence. You ask, server answers, connection closes.
-
-A **WebSocket** is like an open phone line — once established, the connection stays open indefinitely. Both sides can send messages at any time without re-dialing. This is used in:
-
-- Real-time chat apps (Slack, Discord)
-- Multiplayer games
-- Live dashboards / stock tickers
-- IoT device fleets (devices report sensor data continuously)
-- Collaborative editing (Google Docs)
-
-WebSocket connections are called **stateful** because the server must remember the state (the open connection, the associated user session) for the entire duration — which might be hours or days.
-
-### What is MQTT?
-
-MQTT (Message Queuing Telemetry Transport) is a publish-subscribe protocol designed for IoT devices. A device (e.g., a temperature sensor) connects to an **MQTT broker** and either publishes data to a "topic" or subscribes to receive messages on a topic. Like WebSockets, MQTT connections are persistent and long-lived.
+1. [How to Use This Guide](#how-to-use-this-guide)
+2. [Big Picture in Plain English](#big-picture-in-plain-english)
+3. [Prerequisite Bootcamp](#prerequisite-bootcamp)
+4. [Project Structure You Should Know](#project-structure-you-should-know)
+5. [Phase 0: Base Paper Replication](#phase-0-base-paper-replication)
+6. [Phase 1 Shared Infrastructure: WebSocket Experiments](#phase-1-shared-infrastructure-websocket-experiments)
+7. [Experiment A: HPA Baseline](#experiment-a-hpa-baseline)
+8. [Experiment B1: Cyclic Churn and Over-Provisioning](#experiment-b1-cyclic-churn-and-over-provisioning)
+9. [Experiment B2: Forced Scale-Down and Reconnection Storms](#experiment-b2-forced-scale-down-and-reconnection-storms)
+10. [Experiment B3: Idle Connections and Permanent Loss](#experiment-b3-idle-connections-and-permanent-loss)
+11. [Experiment C: StatefulAutoscaler Solution](#experiment-c-statefulautoscaler-solution)
+12. [Experiment D: HPA with Custom Connection Metric](#experiment-d-hpa-with-custom-connection-metric)
+13. [Experiment E: KEDA Baseline](#experiment-e-keda-baseline)
+14. [Failure Mode Experiments](#failure-mode-experiments)
+15. [Evidence Chain Summary](#evidence-chain-summary)
+16. [How to Read the Controller Code](#how-to-read-the-controller-code)
+17. [Phase 2: MQTT Generalisation Project](#phase-2-mqtt-generalisation-project)
+18. [Common Mistakes to Avoid](#common-mistakes-to-avoid)
+19. [Final Master Quiz](#final-master-quiz)
 
 ---
 
-## 2. The Core Problem this Project Solves
+## How to Use This Guide
 
-### The Mismatch
+Read in order the first time. The experiments form a chain:
 
-HPA was designed for **stateless** workloads. A stateless app (like a REST API) handles each request independently — any pod can handle any request, and terminating a pod mid-flight at worst drops one in-flight request, which the client retries transparently.
-
-WebSocket and MQTT workloads are **stateful**. Each active connection lives on a specific pod. If you kill that pod:
-
-1. **Every connection on that pod is immediately severed.** 100 connected users suddenly get a disconnect error.
-2. **All 100 users reconnect at the same time.** This is a **reconnection storm** — a massive simultaneous surge of TCP handshakes hitting the remaining pods.
-3. **The reconnection storm drives CPU through the roof.** HPA sees the CPU spike and scales UP, just as it was trying to scale DOWN.
-4. **Oscillation begins.** Scale down → storm → scale up → calm → scale down → storm → repeat. The cluster never stabilizes.
-
-### What HPA Does Wrong
-
-```
-Scenario: 500 users are connected. They all go idle (stop sending messages).
-CPU drops to near 0%. HPA sees: "CPU is below target, time to remove pods."
-HPA kills 3 pods. Those 3 pods happen to hold 300 live connections.
-300 users get a disconnect. 300 users immediately reconnect.
-CPU spikes hard. HPA scales back up.
-→ The problem was never solved. It just repeats.
+```text
+Base HPA theory
+-> WebSocket failure evidence
+-> Custom StatefulAutoscaler solution
+-> Stronger baselines: HPA custom metric and KEDA
+-> Failure scenarios
+-> MQTT generalisation project
 ```
 
-CPU is a **lagging, indirect indicator** of connection-based load. A user can hold a WebSocket connection for hours while generating zero CPU. HPA is blind to this.
+For every phase, ask yourself:
 
-### The Project's Solution
+- What is being tested?
+- Why is this experiment needed?
+- What must already be true before the experiment makes sense?
+- What did the result prove?
+- What did it not prove?
 
-Build a **custom Kubernetes controller** (the `StatefulAutoscaler`) that:
+The root folders with theory are:
 
-1. Scales based on **connection count**, not CPU.
-2. Never terminates a pod that still holds active connections.
-3. Uses a **cooldown window** to avoid panic scale-downs during brief network blips.
-4. Proves the problem empirically across a series of controlled experiments.
+- `md/` - project notes, plans, experiment guides, MQTT plan, KEDA notes, flaws/review notes.
+- `Paper-Latex/` - paper source, final plots, paper-specific framing.
+- `paper.md` - current paper game plan and status.
+- `experiments.md` - chronological experiment log.
+- `README.md` - main project overview.
 
 ---
 
-## 3. Project Structure at a Glance
+## Big Picture in Plain English
 
-```
-future-work/
-├── base-paper-implementation/   ← Phase 0: original stateless HPA experiments
-│   ├── krm-experiment/          ← CPU-based HPA baseline (stateless HTTP app)
-│   └── pcm-exp/                 ← Prometheus custom metrics HPA (stateless HTTP app)
-│
-├── workloads/
-│   ├── websocket/               ← The WebSocket server (Python asyncio + websockets library)
-│   │   └── app/server.py        ← Core server: handles connections, exposes /metrics
-│   └── mqtt/                    ← (Future) MQTT broker
-│
-├── load-generator/
-│   └── websocket-client/        ← Python async client: opens N WebSocket connections
-│       └── client.py
-│
-├── experiments/
-│   └── websocket/
-│       ├── experiment-a-hpa-baseline/
-│       ├── experiment-b1-hpa-churn/
-│       ├── experiment-b2-hpa-churn-instrumented/
-│       ├── experiment-b3-hpa-idle-connections/
-│       └── experiment-c-stateful/
-│
-├── controller/                  ← The custom StatefulAutoscaler (Go / Kubebuilder)
-│   ├── internal/controller/     ← Core reconciliation loop
-│   └── api/v1alpha1/            ← CRD type definitions
-│
-├── scripts/                     ← Shell scripts that orchestrate each experiment end-to-end
-│   ├── run-experiment-a.sh
-│   ├── run-experiment-b1.sh
-│   ├── run-experiment-b2.sh
-│   ├── run-experiment-b3.sh
-│   └── run-experiment-c.sh
-│
-├── analysis/                    ← Python scripts to parse logs and generate plots
-│
-└── results/
-    ├── raw/                     ← Raw CSV logs from experiments
-    └── processed/               ← Generated plots and analysis
+Kubernetes can automatically add or remove pods. The built-in tool for this is HPA, the Horizontal Pod Autoscaler. HPA usually watches CPU.
+
+That works for a normal HTTP API:
+
+```text
+request arrives -> pod uses CPU -> request finishes -> pod is free again
 ```
 
-Every experiment follows the same pattern:
-1. A shell script creates a fresh `kind` cluster.
-2. It deploys the server, load generator, and monitoring.
-3. It runs the load pattern, collecting logs every few seconds.
-4. It saves raw logs to `results/raw/`.
-5. An analysis Python script parses the logs and generates plots.
+But this project studies persistent connections such as WebSocket and MQTT:
+
+```text
+client connects -> connection stays open for minutes or hours -> client may send nothing
+```
+
+An idle connection may use almost no CPU, but it is still important state. If Kubernetes kills the pod holding that connection, the client is disconnected. If many clients are disconnected at the same time, they reconnect at the same time. That creates a reconnection storm.
+
+The STAR project builds and evaluates a custom Kubernetes controller called `StatefulAutoscaler`. Instead of asking "how much CPU is being used?", it asks "how many active connections exist?" It then keeps enough pods alive for those connections and uses a cooldown window before scaling down.
+
+Current paper status from `paper.md` and actual results in the repo:
+
+- WebSocket evidence chain is complete.
+- Experiment C, the custom controller validation, has 5 multi-run data sets (runs 2-5 used; run 1 excluded for log artifact).
+- Experiment D, HPA with a custom connection metric, has 5 multi-run data sets.
+- Experiment E, KEDA, has 5 completed runs with processed results (pod_seconds ~4145, scale-up ~26s, peak replicas 8).
+- Failure scenarios (metric staleness, instant spike, Prometheus outage) are fully tested with raw data, processed CSVs, and plots.
+- MQTT experiments are implemented (all code, manifests, scripts created) but not yet run. Results are pending.
 
 ---
 
-## 4. Phase 0 — Base Paper Implementation (The Foundation)
+## Prerequisite Bootcamp
 
-Before the WebSocket experiments, an earlier piece of research evaluated HPA on **stateless** HTTP workloads. This section is crucial context because it explains *why* the team even considered building a custom controller.
+This section gives you the minimum vocabulary needed before the phases.
 
-### 4.1 KRM Experiment — CPU-based HPA
+### Kubernetes Objects
 
-**KRM** = Kubernetes Resource Metrics (the native metrics-server pipeline).
+Think of Kubernetes as a system that keeps the real world matching a desired state.
 
-#### What was tested
+| Term | Easy meaning | Why it matters here |
+|---|---|---|
+| Cluster | The whole Kubernetes environment | All experiments run inside a local cluster |
+| Node | One machine in the cluster | Pods are scheduled onto nodes |
+| Pod | One running instance of an app | Connections live inside pods |
+| Deployment | A rule saying "keep N pods running" | Autoscalers change `spec.replicas` on a Deployment |
+| Service | Stable network name for a group of pods | Clients connect to the Service, not a specific pod |
+| HPA | Built-in scaler that changes replica count | Main baseline being tested |
+| Metrics Server | Provides CPU/memory metrics to Kubernetes | Needed by CPU-based HPA |
+| Prometheus | Pulls app metrics like `active_connections` | Used by the custom controller and custom metric baselines |
+| CRD | Adds a new custom Kubernetes object type | `StatefulAutoscaler` is a CRD |
+| Controller | Program that watches objects and acts | STAR controller watches `StatefulAutoscaler` objects |
 
-A simple HTTP server that, when it receives a request, runs a CPU-intensive spin loop for a configurable number of iterations. The load generator fires HTTP requests at it at high rate. HPA watches CPU and scales the deployment up or down.
+### Containers and `kind`
 
-The key variable: **`--metric-resolution`** (how often metrics-server collects CPU samples). Values tested: 15s, 30s, 60s.
+The experiments use `kind`, which means Kubernetes in Docker. A `kind` cluster is made of Docker containers pretending to be Kubernetes nodes. This makes experiments cheap and reproducible.
 
-#### What was found
+Why use `kind`:
 
-- At `15s` resolution: HPA reacted quickly. Scaling lag was minimal.
-- At `60s` resolution: HPA saw stale data. The "staircase effect" appeared — HPA would see the same old CPU value across multiple 15-second sync cycles and take multiple scale-up steps when one would have been enough.
-- **Insight**: Because CPU is a *lagging indicator* (it's already high by the time HPA notices), there is always some hysteresis (delay between load arrival and scaling actuation).
+- No cloud bill.
+- Same cluster can be recreated again and again.
+- Good for controlled experiments.
 
-#### Key metric: `pod_seconds`
+Limitations:
 
-`pod_seconds` = (number of replicas) × (time each replica was running). This is a proxy for cloud resource cost. Over-provisioning wastes `pod_seconds`. Under-provisioning drops requests.
+- All nodes still share one physical machine.
+- CPU measurements are relative to the host.
+- Real cloud scheduling and networking may behave differently.
 
-#### Caveat
+### HPA in One Formula
 
-This experiment proved only that the *timing* of CPU sampling matters for stateless apps. It did not expose anything about connection state, because HTTP requests are stateless — a pod can be terminated mid-request and the client just retries.
+HPA periodically computes:
+
+```text
+desiredReplicas = ceil(currentReplicas * currentMetric / targetMetric)
+```
+
+Example:
+
+```text
+currentReplicas = 2
+current CPU = 120%
+target CPU = 60%
+
+desiredReplicas = ceil(2 * 120 / 60) = ceil(4) = 4
+```
+
+So HPA scales from 2 pods to 4 pods.
+
+Important: HPA does not think like a human. It does not know users, sessions, or protocols. It sees numbers and changes replica count.
+
+### Scale-Up vs Scale-Down
+
+Scale-up is usually fast because lack of capacity hurts users immediately.
+
+Scale-down is usually delayed because removing pods too quickly can cause instability. HPA's default scale-down stabilization window is 300 seconds, or 5 minutes.
+
+That delay helps stateless apps, but it does not solve the persistent connection problem. Eventually HPA still removes pods, and if those pods hold live sessions, the sessions die.
+
+### Stateless vs Stateful
+
+Stateless workload:
+
+```text
+request 1 can go to pod A
+request 2 can go to pod B
+no important memory is tied to pod A
+```
+
+Stateful persistent-connection workload:
+
+```text
+client opens WebSocket or MQTT session to pod A
+session stays on pod A
+if pod A dies, the session dies
+```
+
+This difference is the heart of the project.
+
+### WebSocket
+
+WebSocket is a long-lived connection often used for chat, multiplayer games, live dashboards, and collaboration tools. Unlike normal HTTP, the connection remains open so both client and server can send messages whenever needed.
+
+In this repo:
+
+- WebSocket server: `workloads/websocket/app/server.py`
+- Instrumented server: `workloads/websocket/app-instrumented/server.py`
+- Load generator: `load-generator/websocket-client/client.py`
+
+The instrumented server exposes:
+
+- `active_connections` - current open connections.
+- `new_connections_total` - total connections ever opened.
+- `/metrics` - Prometheus scrape endpoint.
+- `/drain` - asks server to stop accepting new connections.
+
+### MQTT
+
+MQTT is a publish/subscribe protocol used heavily in IoT.
+
+Core words:
+
+| MQTT term | Meaning |
+|---|---|
+| Broker | Server that receives and routes messages |
+| Client | Device/app that connects to the broker |
+| Topic | Named channel like `factory/line1/temp` |
+| Publish | Send a message to a topic |
+| Subscribe | Ask to receive messages from a topic |
+| Keepalive | Lightweight heartbeat so broker knows client is alive |
+| QoS | Delivery guarantee level |
+| Session | Broker-side state for a client |
+
+MQTT has the same scaling problem as WebSocket: clients can stay connected while sending almost nothing. CPU can be near zero while thousands of sessions are alive.
+
+### Prometheus Metrics: Gauge vs Counter
+
+A Gauge can go up and down.
+
+```text
+active_connections = 800
+active_connections = 790
+active_connections = 812
+```
+
+A Counter only goes up.
+
+```text
+new_connections_total = 1000
+new_connections_total = 1800
+new_connections_total = 2600
+```
+
+Why this matters:
+
+- Use a Gauge for "how many are active now?"
+- Use a Counter for "how fast are new connections arriving?"
+
+Prometheus can calculate reconnection storm rate with:
+
+```text
+rate(new_connections_total[15s])
+```
+
+### Check Yourself
+
+Questions:
+
+1. Why can CPU be a bad signal for WebSocket or MQTT load?
+2. What does `active_connections` measure?
+3. Why is `new_connections_total` a Counter instead of a Gauge?
+4. What does HPA actually modify when it scales a Deployment?
+5. Why is `kind` useful for this project?
+
+Answers:
+
+1. Because clients can keep long-lived sessions open while sending no messages, so CPU can be near zero even though the app is serving many live users.
+2. It measures the number of currently open persistent connections.
+3. Reconnection rate is calculated from the increase over time. A Counter only increases, so Prometheus `rate()` can safely compute connections per second.
+4. It changes the Deployment's desired replica count, usually `deployment.spec.replicas`.
+5. It creates a reproducible local Kubernetes cluster without cloud infrastructure.
 
 ---
 
-### 4.2 PCM Experiment — Prometheus Custom Metrics HPA
+## Project Structure You Should Know
 
-**PCM** = Prometheus Custom Metrics. Instead of using the built-in metrics-server CPU signal, HPA is pointed at custom metrics exposed by Prometheus.
+Important paths:
 
-#### Three configurations tested
+```text
+workloads/websocket/
+  app/server.py
+  app-instrumented/server.py
+  k8s/deployment.yml
+  k8s/service.yml
 
-| Name | Metric used by HPA |
-|------|--------------------|
-| PCM-CPU | CPU, but routed through Prometheus (to isolate scrape latency) |
-| PCM-H | `http_requests_per_second` (a leading indicator — directly measures incoming traffic) |
-| PCM-CH | Hybrid: `max(CPU_recommendation, HTTP_recommendation)` |
+workloads/mqtt/
+  app/broker.py
+  app/Dockerfile
+  k8s/deployment.yml
+  k8s/service.yml
+  k8s/hpa.yml
 
-#### The Staircase Effect — explained
+load-generator/websocket-client/
+  client.py
 
+load-generator/mqtt-client/
+  client.py
+  Dockerfile
+
+controller/
+  api/v1alpha1/statefulautoscaler_types.go
+  internal/controller/statefulautoscaler_controller.go
+  internal/controller/prometheus.go
+
+monitoring/prometheus/
+  configmap.yaml
+  deployment.yaml
+  service.yaml
+
+scripts/
+  run-experiment-a.sh
+  run-experiment-b1.sh
+  run-experiment-b2-instrumented.sh
+  run-experiment-b3.sh
+  run-experiment-c.sh
+  run-experiment-d.sh
+  run-experiment-e.sh
+  run-failure-scenarios.sh
+  run-experiment-mqtt-a.sh
+  run-experiment-mqtt-b.sh
+  run-experiment-mqtt-c.sh
+  run-multi.sh
+
+experiments/websocket/
+  experiment-a-hpa-baseline/
+  experiment-b1-hpa-churn/
+  experiment-b2-hpa-churn-instrumented/
+  experiment-b3-hpa-idle-connections/
+  experiment-c-stateful/
+  experiment-d-hpa-custom-metric/
+  experiment-e-keda/
+
+experiments/mqtt/
+  experiment-a-hpa-baseline/
+  experiment-b-stateful/
+  experiment-c-idle-connections/
+
+analysis/
+  parse_logs.py, plot_experiment.py
+  experiment-b3/
+  experiment-c/
+  experiment-d/
+  experiment-e/
+  failure-scenarios/
+  mqtt/
+
+results/
+  raw/websocket/       (single-run raw logs)
+  raw/websocket/multi/ (multi-run raw logs for C, D, E)
+  raw/websocket/failure-{1,2,3}-*/
+  processed/websocket/ (parsed CSVs, plots, summaries)
+
+md/
+  theory, plans, KEDA notes, MQTT plan, next-steps
+
+Paper-Latex/
+  paper source and publication figures
 ```
-Prometheus scrape_interval = 60s.
-HPA sync = 15s.
 
-t=0s:   Load spikes. CPU goes to 200%.
-t=0s:   Prometheus hasn't scraped yet — still has old data (0%).
-t=15s:  HPA checks. Prometheus metric = 0%. HPA does nothing.
-t=30s:  HPA checks. Prometheus metric = 0%. HPA does nothing.
-t=45s:  HPA checks. Prometheus metric = 0%. HPA does nothing.
-t=60s:  Prometheus finally scrapes. Metric = 200%.
-t=60s:  HPA wakes up: "Oh! 200% CPU." Scales up.
+Every experiment follows the same skeleton:
 
-→ 60 seconds of unhandled load. Users experienced slowness for a full minute.
+```text
+create fresh kind cluster
+-> install metrics-server
+-> install Prometheus
+-> build/load images
+-> deploy workload and scaler
+-> run load generator
+-> collect logs every few seconds
+-> parse logs
+-> generate plots
+-> interpret result
 ```
-
-With `scrape_interval=15s`, this collapses to ~15 seconds of lag — much better.
-
-#### PCM-H: Leading indicator
-
-`http_requests_per_second` is measured *at the ingress* — the second a new request lands, the metric changes. This is a **leading indicator**: it signals load before CPU even has time to rise. PCM-H dramatically reduced scaling lag.
-
-#### PCM-CH: Hybrid max-selection
-
-Using `max(CPU, HTTP)` means HPA will scale up if *either* metric says so. This prevents a scenario where CPU is low but request rate is suddenly spiking — the HTTP metric catches it first.
-
-#### Caveat and the bridge to this project
-
-The PCM experiments made HPA faster and smarter — for stateless HTTP. But they still fundamentally relied on the assumption that scaling down is safe. For WebSocket workloads, no metric tuning can fix the fact that **tearing down a pod forcibly severs live connections**. That is an architectural problem, not a measurement problem.
 
 ---
 
-### 4.3 Lessons from the Base Paper
+## Phase 0: Base Paper Replication
 
-| Lesson | Implication for WebSocket work |
-|--------|-------------------------------|
-| CPU is a lagging indicator | Even if you could use CPU for WebSockets, you'd still be too slow |
-| Prometheus custom metrics give leading signals | The custom controller should use Prometheus `active_connections` |
-| Scrape interval matters | Set Prometheus `scrape_interval: 15s` in all experiments |
-| Hybrid metric selection prevents saturation | Future work: combine connection count with CPU ceiling |
-| Stateless assumptions baked into HPA | Fundamental incompatibility with persistent connections |
+Phase 0 is not the final contribution. It is the foundation. It teaches what normal HPA behavior looks like when HPA is used on stateless HTTP workloads.
+
+### Prerequisites for Phase 0
+
+Before Phase 0, understand:
+
+- HTTP request lifecycle.
+- CPU utilization.
+- HPA formula.
+- Metrics Server.
+- Prometheus scrape interval.
+- Difference between a lagging metric and leading metric.
+
+Lagging metric:
+
+```text
+CPU rises after work has already arrived.
+```
+
+Leading metric:
+
+```text
+Request rate rises as soon as traffic arrives, before CPU fully reacts.
+```
+
+### Concept: Why Start with Stateless HTTP?
+
+The project begins with stateless HTTP because that is where HPA is expected to work. If HPA behaves badly even there, then later WebSocket failures might be caused by broken setup. By proving the setup works for stateless workloads, the project creates a fair baseline.
+
+This is good experimental design:
+
+```text
+first show the tool works in its intended environment
+then change one assumption
+then observe what breaks
+```
+
+### KRM Experiment: CPU-Based HPA
+
+KRM means Kubernetes Resource Metrics. In practice, this means HPA reads CPU from Metrics Server.
+
+What was tested:
+
+- A stateless HTTP app that burns CPU per request.
+- A load generator sends high and low request phases.
+- HPA scales based on average CPU.
+- Metrics Server resolution is changed: 15s, 30s, 60s.
+
+Why:
+
+- To learn how metric freshness affects HPA reaction time.
+- To reproduce the base paper behavior.
+- To establish that the local Kubernetes setup can produce meaningful scaling data.
+
+Important idea: the staircase effect.
+
+If Metrics Server refreshes every 60 seconds but HPA checks every 15 seconds, HPA may read the same stale CPU value several times:
+
+```text
+t=0s:   load starts
+t=15s:  HPA checks old CPU
+t=30s:  HPA checks old CPU
+t=45s:  HPA checks old CPU
+t=60s:  Metrics Server finally has new CPU
+t=60s:  HPA can react
+```
+
+Result:
+
+- 15s resolution reacts faster.
+- 60s resolution creates more visible lag and stepwise scaling.
+- For stateless HTTP, this is a performance problem, not a correctness problem.
+
+Why it matters later:
+
+Even perfect CPU sampling cannot tell us whether a pod holds live WebSocket or MQTT connections. Phase 0 teaches that metric timing matters, but later phases show that metric meaning matters even more.
+
+### PCM Experiment: Prometheus Custom Metrics
+
+PCM means Prometheus Custom Metrics.
+
+Instead of using only CPU from Metrics Server, HPA can consume metrics exposed by the application and collected by Prometheus.
+
+Three configurations:
+
+| Name | Metric | Meaning |
+|---|---|---|
+| PCM-CPU | CPU through Prometheus | Same signal, different pipeline |
+| PCM-H | HTTP requests per second | Leading traffic signal |
+| PCM-CH | Max of CPU and HTTP recommendation | Hybrid safety signal |
+
+What was tested:
+
+- Does a custom metric help HPA react faster?
+- How does Prometheus scrape interval affect freshness?
+- Can request rate act before CPU saturates?
+
+Why:
+
+- To show that choosing better metrics can improve autoscaling.
+- To create the bridge from "CPU only" to "application-level metrics."
+
+Result:
+
+- Request rate can react earlier than CPU for HTTP.
+- Prometheus scrape interval still matters.
+- Hybrid metrics can reduce saturation.
+
+But:
+
+This still assumes scale-down is safe. For persistent connections, scale-down itself can be dangerous.
+
+### Phase 0 Lesson
+
+HPA can be made smarter for stateless workloads. But Phase 0 does not solve stateful scaling. It only teaches the measurement pipeline and the control loop.
+
+### Phase 0 Quiz
+
+Questions:
+
+1. What does KRM use as the metric source?
+2. What does PCM add that KRM does not have?
+3. Why does a 60s scrape or metric resolution create a staircase?
+4. Why is HTTP request rate a leading indicator?
+5. Why does Phase 0 not prove anything about WebSocket safety?
+
+Answers:
+
+1. Metrics Server resource metrics, mainly CPU and memory.
+2. Application/custom metrics through Prometheus and the Prometheus Adapter path.
+3. HPA checks more often than the metric updates, so it repeatedly sees stale values and changes replicas in delayed steps.
+4. It changes when traffic arrives, before CPU has fully accumulated.
+5. Stateless HTTP has no long-lived session tied to a pod, so killing a pod is not the same as killing hundreds of live sessions.
 
 ---
 
-## 5. Phase 1 — WebSocket Experiments (The Main Research)
+## Phase 1 Shared Infrastructure: WebSocket Experiments
 
-### 5.1 Shared Infrastructure for All Experiments
+Before looking at individual WebSocket experiments, understand the common setup.
 
-Every WebSocket experiment shares the same basic cluster setup. Understand this once and you'll understand all experiments.
+### Prerequisites for Phase 1
 
-#### The Cluster
+You should know:
 
-```bash
-kind create cluster --config scripts/kind.yml
-# kind.yml defines: 1 control-plane node + 2 worker nodes
+- WebSocket is persistent.
+- A Kubernetes Service load-balances new connections to pods.
+- Once a WebSocket is connected, it stays on that pod.
+- Prometheus scrapes `/metrics` every 15 seconds.
+- `active_connections` is a Gauge.
+- `new_connections_total` is a Counter.
+
+### WebSocket Server
+
+The instrumented server is in:
+
+```text
+workloads/websocket/app-instrumented/server.py
 ```
 
-#### The WebSocket Server (`workloads/websocket/app/server.py`)
+Core behavior:
 
-A Python `asyncio` server using the `websockets` library.
-
-Key behaviours:
-- Accepts persistent WebSocket connections.
-- On connection open: increments `active_connections` Prometheus gauge.
-- On connection close: decrements `active_connections` gauge.
-- On message receipt: optionally runs a CPU spin-loop (`CPU_WORK=1`) or does nothing (`CPU_WORK=0`).
-- Exposes `/metrics` on port `8080` in Prometheus text format.
-- Exposes `/drain` on port `8080` — when POSTed to, the server rejects new connections and waits for existing ones to close on their own (used by the custom controller, not by HPA).
-
-```python
-# Simplified server logic
-async def handler(websocket):
-    ACTIVE_CONNECTIONS.inc()        # Prometheus gauge +1
-    NEW_CONNECTIONS.inc()           # Prometheus counter +1
-    try:
-        async for message in websocket:
-            if CPU_WORK > 0:
-                for _ in range(CPU_WORK):  # Artificial CPU burn
-                    pass
-            await websocket.send("ack")
-    finally:
-        ACTIVE_CONNECTIONS.dec()    # Prometheus gauge -1
+```text
+new WebSocket connects
+-> ACTIVE_CONNECTIONS increases by 1
+-> NEW_CONNECTIONS increases by 1
+-> client sends messages
+-> optional CPU loop runs depending on CPU_WORK
+-> connection closes
+-> ACTIVE_CONNECTIONS decreases by 1
 ```
 
-The `CPU_WORK` environment variable is set in the Kubernetes Deployment manifest. Setting it to `1` makes every ping generate measurable CPU. Setting it to `0` makes the server idle regardless of how many connections it holds.
+`CPU_WORK` is critical:
 
-#### The Load Generator (`load-generator/websocket-client/client.py`)
+| `CPU_WORK` | Meaning |
+|---|---|
+| `1` or more | Messages cause CPU work, so CPU roughly follows active sending |
+| `0` | Messages do almost no CPU work, so connections can exist while CPU stays low |
 
-A Python `asyncio` client that runs as a Kubernetes Job. Spawns N concurrent WebSocket connections.
+### Load Generator
 
-Key feature — **linear stagger** to avoid overwhelming the server before HPA can scale:
-```python
-# Don't open all N connections at the same moment
-delay = (client_index / CLIENTS) * RAMP_UP_DURATION
-await asyncio.sleep(delay)
-# Then connect:
-async with websockets.connect(SERVER_URL) as websocket:
-    ...
-```
-This smoothly distributes 800 connection attempts over 90 seconds.
+The load generator creates many async WebSocket clients. It can:
 
-#### Prometheus Monitoring
+- ramp clients gradually,
+- keep connections active by sending pings,
+- hold connections idle,
+- reconnect or refuse to reconnect depending on experiment.
 
-Installed using the Prometheus Helm chart (or raw manifests). Scrapes all pods with the annotation `prometheus.io/scrape: "true"` on port `8080` every 15 seconds.
+The ramp is important. If 800 clients connect at exactly the same instant, the first 2 pods may be overloaded before Kubernetes can scale.
+
+### Prometheus
+
+Prometheus finds pods using annotations:
 
 ```yaml
-# prometheus configmap
-global:
-  scrape_interval: 15s
+prometheus.io/scrape: "true"
+prometheus.io/port: "8080"
+prometheus.io/path: "/metrics"
 ```
 
-#### Metrics Server
+It scrapes every 15 seconds in this project. That gives a reasonably fresh view while still matching HPA's normal timing.
 
-Required for HPA to function. Patched to use `--metric-resolution=15s` (default is 60s) so that CPU data reaches HPA faster.
+### What and Why of the WebSocket Evidence Chain
+
+The WebSocket experiments are not random. Each one removes one excuse.
+
+```text
+A: HPA can work when CPU matches connections.
+B1: Real cyclic load causes over-provisioning.
+B2: Scale-down causes reconnection storms.
+B3: Idle connections can be permanently destroyed.
+C: Custom controller avoids the failure.
+D: Metric alone is not enough.
+E: KEDA is a strong baseline but not fully equivalent yet.
+```
 
 ---
 
-### 5.2 Experiment A — Baseline: Does HPA Even Work for WebSockets?
+## Experiment A: HPA Baseline
 
-**Location**: `scripts/run-experiment-a.sh`, `experiments/websocket/experiment-a-hpa-baseline/`
+### Prerequisites
 
-#### Goal
+Know:
 
-Before declaring HPA broken for WebSockets, check: does it work at all under the most favorable possible conditions?
+- HPA CPU scaling.
+- `CPU_WORK`.
+- Why a baseline matters.
 
-#### Why "most favorable"?
+### What Was Tested?
 
-HPA only understands CPU. For HPA to correctly scale a WebSocket workload, CPU must be tightly correlated with connection count. The server is run with `CPU_WORK=1` — every ping message triggers a CPU spin loop. This creates an artificial but perfect correlation:
+Can CPU-based HPA scale a WebSocket app at all if we give it ideal conditions?
 
-```
-More connections → More pings → More CPU work → Higher CPU% → HPA scales up
-Fewer connections → Fewer pings → Less CPU work → Lower CPU% → HPA scales down
-```
+The setup makes CPU and connections correlated:
 
-This is NOT how real WebSocket workloads behave (in practice, connections are mostly idle), but it gives HPA the best possible chance to succeed.
-
-#### Setup
-
-| Parameter | Value |
-|-----------|-------|
-| `CPU_WORK` | `1` (each ping triggers spin loop) |
-| Load | 800 clients ramp up over ~90s, stay connected and ping for 330s total |
-| HPA target CPU | 60% average utilization |
-| minReplicas | 2 |
-| maxReplicas | 10 |
-| Stabilization window (scale-down) | 300s (default — 5 minutes) |
-
-#### What Happened
-
-```
-t=0s:    2 pods running. No connections.
-t=30s:   400 connections established. CPU spikes to 97% per pod.
-t=60s:   HPA scales: 2 → 4 pods.
-t=90s:   CPU still high. HPA scales: 4 → 5 pods.
-t=120s:  5 pods. CPU settles at ~60% per pod. Stable.
-t=330s:  Load generator terminates. All 400 connections drop. CPU → 0%.
-t=680s:  After 350 seconds of 0% CPU, HPA finally scales down: 5 → 2 pods.
+```text
+more clients -> more pings -> more CPU -> HPA scales up
+fewer clients -> less CPU -> HPA scales down
 ```
 
-#### Result: HPA "works" here
+### Why This Experiment Exists
 
-Under ideal (artificial) conditions, CPU-based HPA correctly scaled the WebSocket server.
+If HPA failed immediately, a reviewer could say the setup is broken. Experiment A shows HPA works when its assumption is true.
 
-**Peak connections**: 388 active.
-**Peak replicas**: 5.
-**Scale-down lag**: 350 seconds (the 5-minute stabilization window plus some buffer).
+### Result
 
-#### The Hidden Danger
+In the observed baseline:
 
-The 350-second scale-down lag is intentional — it prevents HPA from scaling down too quickly when load temporarily dips. But it also means if clients are still connected and just idle for a moment, HPA will eventually try to scale down anyway. The next experiment exposes what happens during that scale-down.
+- active connections peaked around 388 in the clean trace,
+- HPA scaled from 2 to 5 pods,
+- scale-down happened only after the long default stabilization window.
 
-#### Edge Cases / Caveats
+### What This Teaches
 
-- **The artificial CPU correlation is the whole reason this works.** Real WebSocket apps (chat, IoT, games) spend most of their time idle. Remove `CPU_WORK=1` and HPA would never see a signal to scale at all.
-- **388 connections, not 400**: Some connections failed to establish due to the initial pod being overwhelmed before the stagger took effect (a tiny race condition at t=0).
-- **The 5-minute stabilization window**: This was intentionally kept at default to show "best case" HPA behavior. Shortening it (as done in B3) makes things far more dangerous.
+HPA is not useless. It is useful when CPU is a good proxy for load. The later experiments are not "HPA is bad"; they are "CPU is the wrong signal for persistent idle sessions."
+
+### Experiment A Quiz
+
+Questions:
+
+1. Why is Experiment A called a best-case HPA experiment?
+2. What role does `CPU_WORK=1` play?
+3. Why does HPA wait before scaling down?
+4. What would happen if clients stayed connected but stopped sending pings?
+
+Answers:
+
+1. Because every active connection produces CPU, which is exactly what HPA watches.
+2. It creates artificial CPU work per message so CPU tracks active clients.
+3. HPA has a scale-down stabilization window to avoid removing pods during short dips.
+4. CPU would drop, so HPA would eventually think pods are unnecessary even if sessions are still alive.
 
 ---
 
-### 5.3 Experiment B1 — Cyclic Churn: Over-Provisioning Trap
+## Experiment B1: Cyclic Churn and Over-Provisioning
 
-**Location**: `scripts/run-experiment-b1.sh`, `experiments/websocket/experiment-b1-hpa-churn/`
+### Prerequisites
 
-#### Goal
+Know:
 
-Simulate a realistic workload that alternates between high activity and idle periods. Many real applications have this pattern (e.g., a game server during rounds vs. between rounds, a stock trading server during market hours vs. off-hours).
+- HPA scale-down stabilization.
+- Difference between active and idle phases.
+- Why repeated cycles can confuse a control loop.
 
-#### Load Pattern
+### What Was Tested?
 
-```
-HIGH phase (60s): 800 clients pinging heavily (CPU > 60%)
-LOW phase (30s):  clients go idle (CPU ≈ 0%), but connections stay OPEN
-... repeat × 5 cycles
-```
+The workload alternates:
 
-The total cycle period is only 90 seconds — far shorter than HPA's default **300-second (5-minute)** scale-down stabilization window. This means HPA can never finish a scale-down before the next HIGH phase starts. In fact, even after 5 full cycles (450 seconds total), the 300-second stabilization window means HPA needs yet another 300+ seconds to recover to `minReplicas` after the final cycle ends.
-
-#### What Happened
-
-```
-t=5s:    HIGH starts. 419 connections. CPU spikes to 122%.
-t=12s:   HPA: 2 → 5 pods.
-t=27s:   HPA: 5 → 8 pods.
-t=65s:   LOW starts. CPU drops. HPA wants to scale down, but stabilization window starts.
-t=83s:   NEW HIGH starts. HPA: 8 → 10 pods (still going up!).
-t=99s:   HPA hits maxReplicas = 15. Ceiling hit within 99 seconds.
-t=415s:  After a very long LOW phase, HPA finally starts scaling: 15 → 13.
-t=655s:  Still descending: 13 → 12.
-t=700s:  12 → 11.
-t=732s:  11 → 6.
-t=747s:  6 → 2. (Finally back to minimum after ~650 seconds.)
+```text
+HIGH phase: clients send messages, CPU rises
+LOW phase: clients stop sending, CPU falls
+repeat
 ```
 
-#### Result: HPA is stuck at maxReplicas
+Connections may remain open even when CPU falls.
 
-HPA hit the hard ceiling of 15 replicas within 99 seconds and stayed there for nearly 11 minutes. During this time, 13 extra pods sat idle, consuming cluster resources, holding no active useful work.
+### Why This Experiment Exists
 
-#### Why This Happens
+Real systems are cyclic:
 
-The 5-minute (300-second) default stabilization window exists to prevent premature scale-downs. But with 90-second cycles (60s HIGH + 30s LOW), every LOW phase (only 30 seconds long) ends before the stabilization window even begins to measure low CPU. HPA keeps accumulating replicas from the HIGH phases but never gets to release them. The replica count ratchets upward.
+- games have rounds,
+- trading apps have bursts,
+- dashboards refresh in waves,
+- chat apps have quiet periods.
 
-Here is the math:
+The experiment asks: what happens when low periods are shorter than HPA's scale-down window?
+
+### The Trap
+
+HPA's default scale-down window is 300 seconds. If the LOW phase is only around 30-60 seconds, the scale-down timer starts but never finishes.
+
+```text
+LOW starts -> HPA begins waiting
+HIGH returns before 300s -> CPU rises -> wait resets
 ```
-300s window to authorise scale-down.
-LOW phase = 30s.
-30s < 300s → stabilization never expires → HPA never issues a scale-down.
-Even after 5 cycles (450s total), the window must restart from the final LOW phase.
-Total convergence time ≈ 450s + 300s + scale-down steps ≈ 750–800 seconds.
-```
 
-#### Edge Cases / Caveats
+Scale-up can happen repeatedly, but scale-down is blocked. Replica count climbs and stays too high.
 
-- **B1 uses the DEFAULT 300-second stabilization window** (not the 60s window used by B2-Instrumented and B3). The paper explicitly chose to leave it at default to test HPA under its factory settings — not under an artificially aggressive configuration.
-- **LOW phase is only 30 seconds**: Even though the LOW phase looks long on a timeline, it's actually only 30 seconds. The 300s stabilization window means HPA would need the LOW phase to last 5 minutes before it would start scaling down. With a 30-second LOW phase, HPA never even gets close.
-- **Connections dropped to ~45–55 during LOW** (not 0): some connections may still be held open. HPA ran 15 pods for these ~50 connections — massive over-provisioning.
-- **This experiment did NOT observe scale-down killing connections** because the stabilization window kept HPA from scaling down during the experiment window. That failure mode is covered in B2.
-- **maxReplicas acts as a hard budget ceiling**: In production, this prevents runaway cost but also prevents the system from scaling to meet genuine demand.
+### Result
+
+The paper's headline behavior:
+
+- HPA hit `maxReplicas=15` quickly.
+- It took hundreds of seconds to recover after the cycles ended.
+- This created major over-provisioning.
+
+The paper frames one key comparison as 15 pods vs an intended correct count around 8 pods for an 800-client design, which is 87.5% over-provisioning.
+
+### What This Teaches
+
+HPA's default safety behavior can become resource waste for cyclic stateful workloads. This is not connection destruction yet. It is the first warning sign.
+
+### Experiment B1 Quiz
+
+Questions:
+
+1. Why does HPA scale up during HIGH phases?
+2. Why does it not scale down during short LOW phases?
+3. Why is over-provisioning a problem?
+4. Does B1 prove connections are killed?
+
+Answers:
+
+1. CPU rises above the target.
+2. The LOW phase ends before the scale-down stabilization window expires.
+3. Extra pods cost resources and can hide instability until later scale-down happens.
+4. No. B1 mainly proves slow recovery and over-provisioning.
 
 ---
 
-### 5.4 Experiment B2 (Extended LOW) — The Experimental Wander *(not in the paper)*
+## Experiment B2: Forced Scale-Down and Reconnection Storms
 
-**Location**: `scripts/run-experiment-b2.sh`, `experiments/websocket/experiment-b2-hpa-churn/`
+There are two B2 ideas:
 
-> **⚠️ Important for SDE-1 readers**: This experiment does **not appear as a standalone section in the research paper**. It was a necessary stepping stone during development — a "trial run" to check if the failure mode was real before spending time building the full measurement setup. Understanding *why* it was dropped from the paper is as important as understanding what it found.
+- B2 Extended LOW: a pilot that qualitatively showed scale-down kills live connections.
+- B2 Instrumented: the publishable version that measured the storm.
 
-#### What Is an "Experimental Wander"?
+### Prerequisites
 
-In research, an "experimental wander" is a run you do to check a hunch. You're not yet ready to measure things precisely — you just want to know: *is anything interesting happening here at all?* If the answer is yes, you go back, build proper tools, and run it again properly. The second, properly-measured run is what you actually publish.
+Know:
 
-B2 Extended LOW is exactly that. It answered "yes, connections definitely die when HPA scales down" — but it couldn't tell you *how many* connections died or *how fast* clients reconnected. Those are the numbers the paper needs. That's why B2 Instrumented (Section 5.5) exists: it's the same idea, done properly with Prometheus metrics.
+- What happens when Kubernetes terminates a pod.
+- Difference between a current count and a rate.
+- Why a reconnecting client can create CPU load.
 
-#### What Was the Goal Here?
+### What Was Tested?
 
-From B1, we know HPA gets stuck at `maxReplicas` when cycles are fast and never scales down during the experiment. So the next logical question is: **what actually happens when HPA eventually does scale down?** To force that, make the LOW phase so long that it outlasts the 5-minute stabilization window.
+The LOW phase is long enough for HPA to actually scale down. When HPA removes pods, clients on those pods are disconnected. Reconnecting clients create a burst.
 
+### Why This Experiment Exists
+
+B1 showed waste. B2 shows correctness failure. It answers:
+
+```text
+When HPA finally removes pods, what happens to the live sessions?
 ```
-HIGH (60s): 500 connections, pinging hard (CPU high).      ← HPA scales UP
-Extended LOW (200s+): clients go silent, connections stay open. ← HPA eventually scales DOWN
-→ The LOW outlasts the 5-minute window, so HPA has no choice but to start killing pods.
+
+### Reconnection Storm
+
+If 800 clients are connected and HPA kills pods holding many of them:
+
+```text
+connections die
+-> clients notice
+-> clients reconnect
+-> server receives many handshakes at once
+-> CPU spikes
+-> HPA may scale up again
 ```
 
-#### What Happened (3 Cycles)
+This feedback loop can keep the system unstable.
 
-Each cycle followed the same pattern:
+### Instrumentation
 
-1. HIGH: HPA scales up to 8–10 pods.
-2. Extended LOW: CPU is 0%. After 5+ minutes, HPA scales back down to 2 pods.
-3. Kubernetes terminates 6–8 pods. Each pod holds ~80–100 live WebSocket connections.
-4. Those ~600 connections are hard-killed (TCP RST — the networking equivalent of hanging up on someone mid-sentence).
-5. Clients detect disconnect and immediately try to reconnect.
-6. Reconnection burst hits the now-tiny 2-pod cluster.
-7. CPU spikes from the reconnection rush. HPA scales back up. Cycle repeats.
+B2 Instrumented added Prometheus metrics:
 
-Full replica transition log: `2 → 6 → 8 → 2 → 6 → 8 → 10 → 2 → 5 → 10 → 4 → 2`
+- `active_connections`: current open sessions.
+- `new_connections_total`: cumulative connections opened.
 
-#### Why It Was Dropped from the Paper
+Storm rate:
 
-This experiment had one fatal flaw: **it had no way to measure what it claimed to show.**
+```text
+rate(new_connections_total[15s])
+```
 
-The server at this point had no Prometheus metrics. There was no `active_connections` gauge, no connection counter. The only data collected was:
-- `kubectl top pods` (CPU numbers)
-- `kubectl get hpa` (replica counts)
-- `kubectl get pods` (lifecycle events)
+### Result
 
-None of these tell you how many connections were severed, or how fast clients reconnected. You can *see* the pods being killed and *assume* connections died, but you can't put a number on it. A research paper needs numbers.
+Important measured numbers:
 
-Specifically, B2 Extended LOW **cannot answer**:
-- How many connections were severed per scale-down event?
-- At what rate (connections/second) did clients flood back in?
-- Did the server briefly see more connections than the target (overshoot)?
+- target clients: 800,
+- active connection overshoot: up to 1,215,
+- peak reconnection storm: about 1,400 connections/second,
+- HPA repeatedly hit `maxReplicas=15`.
 
-Without those answers, you have an observation but not evidence. The paper needs evidence.
+The overshoot can happen because new connections arrive while old server-side connection objects have not fully cleaned up yet.
 
-#### What It *Did* Accomplish (Its Real Value)
+### What This Teaches
 
-Even though it doesn't appear in the paper, this experiment was not a waste. It did exactly what a pilot run should do:
+HPA scale-down can actively create the next scale-up. The scaler causes the disruption, then reacts to the disruption as if it were external load.
 
-1. **Confirmed the failure is real** — connections really do die when HPA scales down. The hunch was right.
-2. **Defined what needs to be measured** — you saw clients reconnecting but had no numbers. That told you exactly what instrumentation to add.
-3. **Made the case for building B2 Instrumented** — you would not invest in setting up a full Prometheus stack without first checking the failure was real.
+### Experiment B2 Quiz
 
-Think of it like this: before writing a full test suite for a bug, you write a quick one-liner to reproduce it first. B2 Extended LOW was the one-liner. B2 Instrumented was the test suite.
+Questions:
 
-#### Caveats Discovered Here (That Informed B2 Instrumented)
+1. What is a reconnection storm?
+2. Why is `new_connections_total` needed?
+3. Why can active connections briefly exceed the intended client count?
+4. What did B2 prove that B1 did not?
 
-- **The 30-second termination limbo was first noticed here**: Visually, there was a gap between "HPA decided to scale down" and "connections actually disappeared." No exact timestamps, but the delay was visible. This led to the detailed timestamp analysis in B3.
-- **Race condition at scale-down**: When Kubernetes sends `SIGTERM` to a pod, it removes the pod from the Service endpoints first (new connections stop going there), but the existing live connections maintained by the OS kernel stay open until `SIGKILL`. This was suspected here but only measured precisely in B3.
-- **Clients reconnecting aggressively creates a new CPU spike**: Also seen here qualitatively. Exact rates measured in B2 Instrumented (1,400 conn/s).
+Answers:
+
+1. Many clients reconnect at the same time after being disconnected.
+2. It lets Prometheus calculate how quickly new connections are being established.
+3. Old connection state may not be cleaned up before new connections arrive.
+4. B2 proved that HPA scale-down can directly cause large measurable reconnection bursts.
 
 ---
 
-### 5.5 Experiment B2 (Instrumented) — Quantifying the Reconnection Storm
+## Experiment B3: Idle Connections and Permanent Loss
 
-**Location**: `scripts/run-experiment-b2-instrumented.sh`, `experiments/websocket/experiment-b2-hpa-churn-instrumented/`
+### Prerequisites
 
-> **This is the experiment that actually appears in the research paper.** Everything B2 Extended LOW showed qualitatively, this experiment shows with real numbers.
+Know:
 
-#### Goal
+- Idle WebSocket connections can use almost no CPU.
+- HPA can be configured with a shorter scale-down window.
+- Clients may or may not reconnect after failure.
 
-Now that the failure mode is confirmed (from B2 Extended LOW), add Prometheus instrumentation so we can put actual numbers on it. Answer: *how many connections per second are being lost and re-established?* And: *does the reconnection storm overshoot the original connection count?*
+### What Was Tested?
 
-#### What Changed Compared to B2 Extended
+Clients connect and initially send messages, causing CPU so HPA scales up. Then clients stop sending but keep the socket open.
 
-- Server upgraded to `app-instrumented/server.py` — now exports:
-  - `active_connections` (Gauge): current number of open connections.
-  - `new_connections_total` (Counter): total connections ever opened (never decreases).
-  - Reconnection rate = `rate(new_connections_total[15s])` = new connections per second in the last 15s window.
-- 800 connections (unchanged from B2 Extended).
-- **5 full HIGH/LOW cycles** (HIGH=60s, LOW=90s; total period=150s per cycle).
-- HPA policy: `stabilizationWindowSeconds: 0` for scale-up (react immediately to CPU), `stabilizationWindowSeconds: 60` for scale-down.
-- The 90s LOW was deliberately chosen to be greater than the 60s scale-down window, guaranteeing one full scale-down per cycle.
-- Full Prometheus + scrape pipeline at 15s.
+The clients are deliberately configured not to reconnect if disconnected during the idle phase.
 
-#### What Happened
+### Why This Experiment Exists
 
-**Replica behaviour (across 4 cycles):**
+B2 showed reconnecting clients cause storms. B3 shows something even sharper: if clients do not reconnect, HPA permanently destroys sessions.
 
-| Phase | Replicas | CPU% |
-|-------|----------|------|
-| Start | 2 | 52% |
-| Cycle 1 HIGH peak | 15 | 461% → 65% |
-| Cycle 1 LOW | 15 → 7 | 5% → 0% |
-| Cycle 2 HIGH | 7 → 12 → 15 | 73% → 104% |
-| Cycle 2 LOW | 15 → 6 | 0% |
-| Cycle 3 HIGH | 6 → 15 | 87% → 138% |
-| Cycle 3 LOW | 15 → 5 | 0% |
-| Cycle 4 HIGH | 5 → 15 | 73% → 150% |
-| Final (all load stopped) | 15 → 10 → 2 | 0% |
+This models:
 
-**Reconnection storm rates measured:**
+- embedded devices with weak reconnect logic,
+- batch stream consumers,
+- long-running monitoring sessions,
+- clients where disconnect is treated as fatal.
 
-| Cycle | Peak reconnection rate |
-|-------|----------------------|
-| Cycle 1 | **1,400.9 conn/s** |
-| Cycle 2 | **1,298.3 conn/s** |
-| Cycle 3 | **1,399.5 conn/s** |
-| Cycle 4 | **1,251.8 conn/s** |
-| Cycle 5 | (partial — connection pool partially degraded by this point) |
+### The Core Timeline
 
-**Connection overshoot**: During Cycle 2, the active connection count spiked to **1,215** — above the 800 target. This is because clients reconnected so fast that new connections arrived before the old (dead) connections had been cleaned up server-side. The server briefly saw 1,215 connection objects, even though only 800 were genuinely active.
+```text
+800 clients connect
+-> CPU rises
+-> HPA scales up
+-> clients go idle
+-> CPU falls to near zero
+-> HPA waits around 60s
+-> HPA scales down
+-> pods die
+-> connections on those pods die
+-> clients do not reconnect
+-> active_connections drops permanently
+```
 
-#### Edge Cases / Caveats
+### Kubernetes Termination Detail
 
-- **HPA hit maxReplicas=15 in all 4 cycles, every time.** The system was always resource-constrained at peak. It never once had enough capacity.
-- **The connection overshoot (1,215 > 800)** is critical: it means the server experienced more connections than it was designed for during the storm, potentially degrading performance for all users.
-- **Immediate causation proven**: The reconnection rate spiked within one Prometheus scrape interval (15 seconds) of each HPA-initiated scale-down event. This causally links HPA scale-down → connection drops → storm.
-- **The 5-minute default stabilization window** was used here. This made scale-downs happen slowly. B3 will deliberately shorten this to make the problem more acute.
+When Kubernetes terminates a pod:
+
+```text
+SIGTERM sent
+-> pod enters Terminating
+-> Service stops sending new traffic to that pod
+-> existing connections may remain briefly
+-> after terminationGracePeriodSeconds, SIGKILL ends the process
+```
+
+Default grace period is often 30 seconds. This creates a short "termination limbo": the pod is doomed but connections may not disappear instantly.
+
+### Result
+
+The paper reports a permanent staircase pattern, approximately:
+
+```text
+800 -> 744 -> 697 -> 445 -> 79
+```
+
+The exact step sizes depend on how connections were distributed across pods. The important point is that the drops are synchronized with HPA removing pods.
+
+### What This Teaches
+
+CPU-based HPA can be actively dangerous for idle persistent connections. Low CPU does not mean "safe to remove pods."
+
+### Experiment B3 Quiz
+
+Questions:
+
+1. Why do idle connections fool CPU-based HPA?
+2. Why are clients configured not to reconnect in B3?
+3. What does the staircase shape prove?
+4. Why does the 30-second termination grace period matter?
+
+Answers:
+
+1. They are live sessions but produce little or no CPU.
+2. To make every HPA-caused disconnection permanently visible in the graph.
+3. Each scale-down step kills the connections that were on removed pods.
+4. It explains why connection drops can appear shortly after the replica change, not at the exact same second.
 
 ---
 
-### 5.6 Experiment B3 — The Fatal Flaw (Control Baseline)
+## Experiment C: StatefulAutoscaler Solution
 
-**Location**: `scripts/run-experiment-b3.sh`, `experiments/websocket/experiment-b3-hpa-idle-connections/`
+Experiment C is the main solution experiment.
 
-#### Goal
+### Prerequisites
 
-Create a clean, single-cycle, perfectly controlled demonstration of HPA's fatal flaw:
+Know:
 
-> HPA scales down purely on CPU. It does not know or care how many live connections the pods it kills are holding.
+- Kubernetes controller pattern: observe, compare, act.
+- CRD meaning.
+- Prometheus query basics.
+- Ceiling division.
+- Cooldown/hysteresis idea.
 
-This is the "control" experiment — the definitive proof that directly contrasts with Experiment C.
+### What Is the StatefulAutoscaler?
 
-#### Key Design Decisions
+It is a custom Kubernetes controller in `controller/`.
 
-1. **`scaleDownStabilizationWindowSeconds: 60`** — Instead of the 5-minute default, HPA is configured to scale down after just 60 seconds of low CPU. This makes the scale-down happen within an observable window.
-2. **Two-phase client behavior**:
-   - `CONNECT phase (0–120s)`: clients ping actively (CPU_WORK=1), driving CPU up, causing HPA to scale up.
-   - `IDLE phase (120s+)`: clients stop all pings but **keep the connection open**. CPU crashes to 0%. Connections stay at 800.
-3. **No reconnection on disconnect**: When a client's connection is killed during the IDLE phase, it detects the disconnect and exits without reconnecting. This is the smoking gun — you can see exactly how many connections HPA permanently destroyed.
+It watches custom objects of kind `StatefulAutoscaler`. The CRD spec includes:
 
-#### HPA Manifest (the key change)
+- target Deployment,
+- min replicas,
+- max replicas,
+- target connections per pod,
+- max scale-up step,
+- max scale-down step,
+- scale-up cooldown seconds,
+- scale-down cooldown seconds,
+- drain policy fields.
+
+Code locations:
+
+```text
+controller/api/v1alpha1/statefulautoscaler_types.go
+controller/internal/controller/statefulautoscaler_controller.go
+controller/internal/controller/prometheus.go
+```
+
+### How the Controller Thinks
+
+The current controller asks Prometheus:
+
+```text
+sum(active_connections)
+```
+
+Then it computes:
+
+```text
+rawDesired = ceil(totalConnections / targetConnectionsPerPod)
+```
+
+Example:
+
+```text
+totalConnections = 800
+targetConnectionsPerPod = 100
+
+rawDesired = ceil(800 / 100) = 8 pods
+```
+
+Then it clamps the result:
+
+```text
+if rawDesired < minReplicas -> use minReplicas
+if rawDesired > maxReplicas -> use maxReplicas
+```
+
+Then it applies scale-down stabilization. It remembers recent desired replica values during the cooldown window and uses the highest recent value.
+
+Plain English:
+
+```text
+"If we recently needed 8 pods, do not immediately drop to 2 just because the metric briefly fell."
+```
+
+Then it applies step limits:
+
+```text
+do not add more than maxScaleUpStep pods in one reconcile
+do not remove more than maxScaleDownStep pods in one reconcile
+```
+
+### Important Code Truth
+
+The CRD has drain fields, and the WebSocket app exposes `/drain`. But the current reconcile code primarily computes desired replicas and patches the Deployment. Do not assume a full controller-driven drain workflow exists unless you implement and verify it.
+
+This distinction matters for MQTT. The MQTT implementation should expose `/drain`, but you must check whether it is actually used by lifecycle hooks, controller logic, or only future design notes.
+
+### What Was Tested?
+
+Experiment C uses the same general problem shape as B3 but changes the scaler:
+
+```text
+CPU-HPA is removed
+StatefulAutoscaler is installed
+controller scales on active_connections
+CPU_WORK=0
+```
+
+The controller must work even when CPU carries no useful signal.
+
+### Why This Experiment Exists
+
+It proves the complete fix:
+
+```text
+right metric + cooldown memory + bounded scale-down
+```
+
+The experiment creates a 90-second gap between connection waves. HPA would treat the drop as a reason to remove pods. The StatefulAutoscaler should hold pods warm because the cooldown is 120 seconds.
+
+### Result
+
+Current multi-run result summary from `paper.md`:
+
+- valid Experiment C runs: runs 2-5,
+- run 1 excluded from primary aggregate due to a log concatenation artifact,
+- pod_seconds: about 4280 +/- 67,
+- scale-up reaction: about 22 +/- 6 seconds,
+- scale-down reaction: about 119 +/- 2 seconds,
+- peak replicas: about 9-10,
+- no connection loss observed in controlled valid runs.
+
+Careful wording: say "no connection loss was observed in these controlled runs." Do not claim the system can never lose a connection in production.
+
+### Why Experiment C Wins
+
+During the 90-second gap:
+
+```text
+connections temporarily drop
+-> controller remembers recent high demand
+-> cooldown has not expired
+-> replicas stay warm
+-> next wave reconnects without waiting for pods to be recreated
+```
+
+This is the main idea of connection-context stabilization.
+
+### Experiment C Quiz
+
+Questions:
+
+1. What metric does the current controller query?
+2. What formula turns connection count into replica count?
+3. Why is scale-down cooldown needed?
+4. What does `maxScaleDownStep` protect against?
+5. Why is `CPU_WORK=0` important in Experiment C?
+
+Answers:
+
+1. `sum(active_connections)` from Prometheus.
+2. `ceil(totalConnections / targetConnectionsPerPod)`, then clamp to min/max.
+3. It prevents brief connection drops from immediately destroying warm capacity.
+4. It prevents removing too many pods in one reconciliation cycle.
+5. It proves the controller is not secretly depending on CPU.
+
+---
+
+## Experiment D: HPA with Custom Connection Metric
+
+### Prerequisites
+
+Know:
+
+- HPA can use custom metrics.
+- Prometheus Adapter can expose app metrics to HPA.
+- Correct metric and correct lifecycle policy are different things.
+
+### What Was Tested?
+
+Instead of CPU, vanilla HPA is pointed at `active_connections`.
+
+This asks:
+
+```text
+Do we really need a custom controller?
+Or can HPA with the right metric solve the problem?
+```
+
+### Why This Experiment Exists
+
+This is the strongest reviewer objection. If the paper only compares CPU-HPA to the custom controller, the custom controller is fighting a weak baseline.
+
+Experiment D makes the baseline stronger.
+
+### Result
+
+Current multi-run summary from `paper.md`:
+
+- 5 runs collected,
+- peak replicas: 8 in all runs,
+- pod_seconds: about 3934 +/- 148,
+- scale-up reaction: about 54 +/- 29 seconds, median 48,
+- scale-down reaction: about 313 +/- 96 seconds, median 355,
+- run 3 has an anomalous slow scale-up around 104 seconds and should be investigated/disclosed.
+
+### Interpretation
+
+HPA with the right metric does much better at choosing the right replica count. It reaches 8 pods for the 800-connection case.
+
+But metric choice alone is not the whole solution.
+
+The custom controller's advantage is the connection-context cooldown behavior. It can hold pods warm across a short zero-connection gap. HPA with a custom metric still uses HPA's stabilization semantics, and those semantics are not the same as STAR's sliding high-water behavior.
+
+### Important Trade-Off
+
+Experiment D can have lower pod_seconds than Experiment C because it removes pods earlier. Lower pod_seconds is not automatically better. If pods are removed during a gap and then recreated for the next cycle, users may wait or reconnect into cold capacity.
+
+### Experiment D Quiz
+
+Questions:
+
+1. Why is Experiment D a stronger baseline than CPU-HPA?
+2. What did Experiment D get right?
+3. What did it not fully solve?
+4. Why can lower pod_seconds be misleading?
+
+Answers:
+
+1. It gives HPA the same basic connection metric the custom controller uses.
+2. It chose the correct peak replica count in the collected runs.
+3. It did not fully reproduce STAR's connection-context stabilization behavior.
+4. It may mean pods were removed too early, saving resources while hurting readiness for the next connection wave.
+
+---
+
+## Experiment E: KEDA Baseline
+
+### Prerequisites
+
+Know:
+
+- KEDA means Kubernetes Event-Driven Autoscaling.
+- KEDA can scale based on external systems like Prometheus.
+- KEDA usually manages or wraps an HPA rather than directly replacing all HPA behavior.
+
+### What Was Tested?
+
+KEDA is configured with a Prometheus trigger on:
+
+```text
+sum(active_connections)
+```
+
+and a cooldown period similar to STAR's:
+
+```text
+cooldownPeriod = 120 seconds
+```
+
+### Why This Experiment Exists
+
+KEDA is a real production tool. A reviewer will ask:
+
+```text
+Why not use KEDA?
+```
+
+The paper must answer by testing KEDA directly.
+
+### Current Status
+
+Experiment E now has **5 completed runs** with processed results. All 5 runs are stored in `results/raw/websocket/multi/experiment-e-keda/run_{1..5}/` with parsed CSVs and plots in `results/processed/websocket/multi/experiment-e-keda/`.
+
+From the 5 runs:
+
+- pod_seconds: approximately 4145 (range: 4138-4148)
+- scale-up reaction: approximately 26s (range: 22-33s)
+- peak replicas: 8 in all 5 runs
+- peak connections: 800 in all 5 runs
+- scale-down reaction: not captured in current parser (KEDA manages through HPA)
+
+From `md/KEDA.md`, the observed behavior is:
+
+- KEDA can hold pods through a short drop when cooldown is active.
+- After cooldown expires, KEDA lowers its floor and HPA performs scale-down.
+- KEDA does not expose the same `maxScaleDownStep` behavior as the custom controller.
+- Because KEDA works through HPA, it has different control semantics.
+
+### Interpretation
+
+KEDA is a serious baseline, not a strawman. The custom controller should be framed carefully:
+
+```text
+not "Kubernetes cannot do this"
+but "this controller gives explicit connection-aware cooldown and bounded scale-down semantics for this workload"
+```
+
+Note: An aggregate summary CSV for Experiment E has not been generated yet. The data exists in per-run summaries and should be aggregated using the same `multi_run_stats.py` pattern used for Experiments C and D.
+
+### Experiment E Quiz
+
+Questions:
+
+1. Why must the paper compare against KEDA?
+2. What does `cooldownPeriod` help with?
+3. Why is KEDA not identical to StatefulAutoscaler?
+4. How many Experiment E runs exist now?
+
+Answers:
+
+1. KEDA is the known production-grade tool for event-driven autoscaling.
+2. It delays scale-down after the metric falls, protecting short gaps.
+3. KEDA manages scaling through HPA and does not expose the same direct replica patching and step limits.
+4. Five runs exist with processed results, matching the statistical depth of C and D.
+
+---
+
+## Failure Mode Experiments
+
+### Prerequisites
+
+Know:
+
+- A system should be tested outside the happy path.
+- Prometheus can be stale or unavailable.
+- Kubernetes pod scheduling takes time.
+- Safe failure often means "do not scale down when unsure."
+
+### Why Failure Scenarios Exist
+
+A convincing systems project does not only show success. It also asks:
+
+```text
+Where does this design struggle?
+What happens when dependencies are slow or unavailable?
+Does it fail safely?
+```
+
+### Current Status
+
+All three failure scenarios are **fully tested** with results. Raw data is in `results/raw/websocket/failure-{1,2,3}-*/`, and processed CSVs, per-scenario plots, and a comparative plot are in `results/processed/websocket/`.
+
+The run script is `scripts/run-failure-scenarios.sh` which runs all three scenarios sequentially on a single Kind cluster, then automatically parses and plots results.
+
+### Failure 1: Metric Staleness
+
+What:
+
+- Prometheus scrape interval is increased to 60 seconds.
+
+Why:
+
+- To test whether stale connection data causes bad scale decisions.
+
+Result (from processed data):
+
+- pod_seconds: 4470
+- scale-up reaction: 25s
+- scale-down reaction: 112s
+- peak connections: 1082 (overshoot due to stale metrics)
+- peak replicas: 11
+- Degraded reaction time, but the controller still functioned. Stale metrics caused overshoot because the controller briefly saw outdated connection counts.
+- Safe only if cooldown is longer than the scrape staleness risk.
+
+### Failure 2: Instant Spike
+
+What:
+
+- All 800 clients arrive simultaneously instead of ramping slowly (RAMP_UP_DURATION=0).
+
+Why:
+
+- To test whether the controller can react faster than Kubernetes can schedule pods.
+
+Result (from processed data):
+
+- pod_seconds: 4374
+- scale-up reaction: 6s (fastest of all scenarios — instant demand triggers immediate scaling)
+- scale-down reaction: 359s
+- peak connections: 800 (no overshoot — clean client behavior)
+- peak replicas: 8
+- The bottleneck becomes Kubernetes scheduling and pod readiness, around tens of seconds.
+- This is an infrastructure limit, not only a scaler formula problem.
+
+### Failure 3: Prometheus Outage
+
+What:
+
+- Prometheus pod is killed at t=75s into CYCLE_1, unavailable for 120s.
+
+Why:
+
+- The controller depends on Prometheus for connection count.
+
+Result (from processed data):
+
+- pod_seconds: 4667 (highest — controller held pods conservatively during outage)
+- scale-up reaction: 21s
+- scale-down reaction: 118s
+- peak connections: 921 (some overshoot during recovery)
+- peak replicas: 10
+- The controller correctly avoided unsafe scale-down during the outage. Query errors caused a requeue without patching replicas.
+- Be careful: an empty successful Prometheus result is parsed as 0 in `prometheus.go`, so metric shape and scrape configuration still matter.
+
+### Comparative Results
+
+A side-by-side comparison plot exists at `results/processed/websocket/failure-comparative.png` and `results/processed/websocket/failure_comparative.png`.
+
+| Scenario | pod_seconds | Scale-up (s) | Scale-down (s) | Peak conns | Peak replicas |
+|---|---|---|---|---|---|
+| Metric Staleness | 4470 | 25 | 112 | 1082 | 11 |
+| Instant Spike | 4374 | 6 | 359 | 800 | 8 |
+| Prometheus Outage | 4667 | 21 | 118 | 921 | 10 |
+
+Key takeaway: the STAR controller degrades gracefully in all tested adversarial cases. The worst outcome is temporary over-provisioning (higher pod_seconds), not connection loss.
+
+### Failure Mode Quiz
+
+Questions:
+
+1. Why is stale data dangerous for autoscaling?
+2. Why can an instant spike still hurt even with a correct scaler?
+3. What should a controller do if Prometheus is unreachable?
+4. Why is "empty metric result" different from "query error"?
+5. Which failure scenario had the fastest scale-up reaction and why?
+
+Answers:
+
+1. The scaler may act on old reality rather than current load.
+2. New pods need scheduling and startup time; no scaler can make pods ready instantly.
+3. It should avoid unsafe scale-down and retry later.
+4. A query error clearly means unknown; an empty result may be interpreted as zero unless the code handles it separately.
+5. Instant spike (6s) because all 800 clients arrive at once, creating immediate demand signal.
+
+---
+
+## Evidence Chain Summary
+
+Use this when explaining the project to someone else:
+
+```text
+Phase 0 KRM:
+  CPU-HPA works for stateless HTTP, but metric freshness causes lag.
+
+Phase 0 PCM:
+  Prometheus custom metrics can improve stateless HTTP scaling.
+
+Experiment A:
+  HPA can scale WebSockets when CPU is artificially tied to connections.
+
+Experiment B1:
+  Cyclic active/idle behavior causes HPA to over-provision and recover slowly.
+
+Experiment B2:
+  When HPA scales down, it kills live connections and causes reconnection storms.
+
+Experiment B3:
+  Idle clients that do not reconnect are permanently destroyed by CPU-based scale-down.
+
+Experiment C:
+  StatefulAutoscaler scales on active connections and holds pods through short drops.
+  5 runs completed. No connection loss observed in controlled valid runs.
+
+Experiment D:
+  HPA with connection metric gets replica count right but metric alone is not full lifecycle policy.
+  5 runs completed.
+
+Experiment E:
+  KEDA is a strong comparison. 5 runs completed.
+  pod_seconds ~4145, scale-up ~26s, peak replicas 8.
+  KEDA works well but has different control semantics than STAR.
+
+Failure scenarios:
+  All 3 tested (metric staleness, instant spike, Prometheus outage).
+  STAR degrades gracefully: worst outcome is over-provisioning, not connection loss.
+  Results include per-scenario summaries and comparative plots.
+
+MQTT:
+  Implementation complete (broker, load gen, k8s manifests, experiment scripts, analysis).
+  Experiments not yet run. Results pending.
+```
+
+---
+
+## Key Numbers to Remember
+
+These are the headline numbers from current project notes and actual results in the repo. Always check source files before paper submission.
+
+| Topic | Number |
+|---|---|
+| B1 over-provisioning headline | 15 pods vs about 8 needed, 87.5% over |
+| B2 peak reconnection storm | about 1,400 connections/second |
+| B2 active connection overshoot | up to 1,215 for 800 target clients |
+| B3 permanent loss pattern | about 800 -> 79 remaining |
+| C valid runs | runs 2-5, run 1 excluded for log artifact |
+| C scale-down reaction | about 119 +/- 2 seconds |
+| C pod_seconds | about 4280 +/- 67 |
+| C observed connection loss | none observed in controlled valid runs |
+| D runs | 5 runs |
+| D peak replicas | 8 in all runs |
+| D pod_seconds | about 3934 +/- 148 |
+| E runs | 5 runs completed |
+| E pod_seconds | about 4145 (range 4138-4148) |
+| E scale-up reaction | about 26s (range 22-33s) |
+| E peak replicas | 8 in all 5 runs |
+| E aggregate summary | not yet generated (per-run summaries exist) |
+| Failure 1 (metric staleness) | pod_seconds 4470, scale-up 25s, peak conns 1082, peak replicas 11 |
+| Failure 2 (instant spike) | pod_seconds 4374, scale-up 6s, peak conns 800, peak replicas 8 |
+| Failure 3 (Prometheus outage) | pod_seconds 4667, scale-up 21s, peak conns 921, peak replicas 10 |
+
+---
+
+## How to Read the Controller Code
+
+Start with the CRD type:
+
+```text
+controller/api/v1alpha1/statefulautoscaler_types.go
+```
+
+Understand these fields:
+
+```text
+targetRef
+minReplicas
+maxReplicas
+targetConnectionsPerPod
+maxScaleUpStep
+maxScaleDownStep
+scaleUpCooldownSeconds
+scaleDownCooldownSeconds
+drain
+```
+
+Then read:
+
+```text
+controller/internal/controller/prometheus.go
+```
+
+It hard-codes the Prometheus query:
+
+```text
+sum(active_connections)
+```
+
+This is why MQTT can reuse the controller if the broker exposes the same metric name.
+
+Then read:
+
+```text
+controller/internal/controller/statefulautoscaler_controller.go
+```
+
+Follow this flow:
+
+```text
+load StatefulAutoscaler object
+-> load target Deployment
+-> read current replicas
+-> query Prometheus for total connections
+-> compute raw desired replicas
+-> clamp to min/max
+-> stabilize scale-down using recent desired history
+-> apply max scale-up/down step limits
+-> patch Deployment replicas if needed
+-> requeue
+```
+
+Controller quiz:
+
+1. Where is the Prometheus query defined?
+2. Why is the query protocol-agnostic?
+3. What happens when `targetConnectionsPerPod` is zero?
+4. What data structure stores stabilization history?
+
+Answers:
+
+1. `controller/internal/controller/prometheus.go`.
+2. It only asks for `active_connections`, not WebSocket-specific data.
+3. The controller requeues without scaling.
+4. A package-level map named `scaleDownHistory`, protected by a mutex.
+
+---
+
+## Phase 2: MQTT Generalisation Project
+
+The MQTT implementation is **complete**. All code, manifests, experiment scripts, analysis scripts, and wrapper scripts have been created. The experiments have not yet been run, so results and plots are pending.
+
+The WebSocket work proves the idea for one protocol. MQTT is how the project shows the idea generalises to another important persistent-connection protocol.
+
+### Prerequisites for MQTT Work
+
+Before coding, the intern should understand:
+
+- MQTT broker/client/topic model.
+- Difference between publish and subscribe.
+- Keepalive and idle sessions.
+- QoS basics.
+- Python async basics.
+- Kubernetes Deployment and Service YAML.
+- Prometheus metrics exposition.
+- Existing WebSocket server pattern.
+- Existing STAR controller query: `sum(active_connections)`.
+
+### What MQTT Must Prove
+
+Research questions from `md/mqtt-experiment-plan.md`:
+
+| ID | Question |
+|---|---|
+| RQ-M1 | Does HPA disrupt active MQTT sessions when it scales down? |
+| RQ-M2 | Does STAR scale MQTT brokers proportionally to active connections without disrupting sessions? |
+| RQ-M3 | Does HPA mishandle idle MQTT clients while STAR holds appropriate capacity? |
+
+### Why Mosquitto Is Not Enough
+
+The original MQTT deployment used `eclipse-mosquitto:2`, which does not expose `/metrics` or `/drain`. A custom Python broker using `amqtt` has been implemented instead.
+
+Implemented files:
+
+```text
+workloads/mqtt/app/broker.py           ← custom Python MQTT broker
+workloads/mqtt/app/requirements.txt
+workloads/mqtt/app/Dockerfile
+workloads/mqtt/k8s/deployment.yml      ← updated to use custom broker
+workloads/mqtt/k8s/service.yml
+workloads/mqtt/k8s/hpa.yml
+load-generator/mqtt-client/client.py   ← persistent MQTT load generator
+load-generator/mqtt-client/requirements.txt
+load-generator/mqtt-client/Dockerfile
+```
+
+Mosquitto is a real broker, but for this experiment we need:
+
+- `active_connections` metric on `/metrics`,
+- optional `new_connections_total`,
+- HTTP `/drain`,
+- behavior that mirrors the WebSocket experiment server.
+
+The plan proposes a custom Python broker using `amqtt` plus an HTTP server, similar to the WebSocket server.
+
+### MQTT Architecture
+
+Target architecture:
+
+```text
+mqtt-loadgen Job
+-> mqtt-service
+-> mqtt-broker pods on port 1883
+-> broker exposes /metrics on port 8080
+-> Prometheus scrapes active_connections
+-> STAR controller queries sum(active_connections)
+-> controller scales mqtt-broker Deployment
+```
+
+### MQTT Component 1: Custom Broker
+
+Create:
+
+```text
+workloads/mqtt/app/broker.py
+workloads/mqtt/app/requirements.txt
+workloads/mqtt/app/Dockerfile
+```
+
+Broker requirements:
+
+- listen on MQTT port 1883,
+- expose HTTP `/metrics` on port 8080,
+- expose HTTP `/drain` on port 8080,
+- count active MQTT connections,
+- ideally count total new connections,
+- reject new clients when draining,
+- keep metric name exactly `active_connections`.
+
+Acceptance test:
+
+```text
+run broker locally or in a pod
+curl /metrics
+see: active_connections 0
+connect one MQTT client
+curl /metrics
+see: active_connections 1
+disconnect client
+curl /metrics
+see: active_connections 0
+```
+
+### MQTT Component 2: Load Generator
+
+Create:
+
+```text
+load-generator/mqtt-client/client.py
+load-generator/mqtt-client/requirements.txt
+load-generator/mqtt-client/Dockerfile
+```
+
+Load generator requirements:
+
+- create N MQTT clients,
+- ramp over configurable seconds,
+- subscribe to unique topics,
+- optionally publish tiny ping messages,
+- support idle mode with long `PING_INTERVAL`,
+- log connects and disconnects,
+- keep running long enough for HPA/STAR decisions.
+
+Useful environment variables:
+
+```text
+BROKER_HOST
+BROKER_PORT
+CLIENTS
+RAMP_SECONDS
+PING_INTERVAL
+DURATION
+```
+
+Acceptance test:
+
+```text
+start broker
+run load generator with CLIENTS=10
+broker /metrics should reach about 10 active connections
+load generator logs should show stable connected clients
+```
+
+### MQTT Component 3: Kubernetes Manifests
+
+Update or create:
+
+```text
+workloads/mqtt/k8s/deployment.yml
+workloads/mqtt/k8s/service.yml
+workloads/mqtt/k8s/hpa.yml
+```
+
+Deployment must:
+
+- use custom `mqtt-broker:latest` image,
+- expose container ports 1883 and 8080,
+- add Prometheus scrape annotations,
+- set resource requests and limits,
+- consider `terminationGracePeriodSeconds`,
+- optionally add a `preStop` hook that calls `/drain`.
+
+Service must:
+
+- expose MQTT port 1883,
+- expose metrics port 8080 if needed for debugging.
+
+HPA must:
+
+- target `mqtt-broker`,
+- use CPU for MQTT-A and MQTT-C HPA side,
+- set clear min/max replicas.
+
+### MQTT Component 4: Prometheus
+
+The current Prometheus config already scrapes annotated pods generally:
+
+```text
+monitoring/prometheus/configmap.yaml
+```
+
+The intern should verify MQTT broker pods have the correct annotations so the existing `kubernetes-pods` job discovers them.
+
+Acceptance test:
+
+```text
+port-forward Prometheus
+query sum(active_connections)
+confirm MQTT broker metric appears
+```
+
+### MQTT Component 5: StatefulAutoscaler CR
+
+Create:
+
+```text
+experiments/mqtt/experiment-b-stateful/statefulautoscaler.yaml
+experiments/mqtt/experiment-c-idle-connections/statefulautoscaler.yaml
+```
+
+Example settings:
 
 ```yaml
-apiVersion: autoscaling/v2
-kind: HorizontalPodAutoscaler
-spec:
-  minReplicas: 2
-  maxReplicas: 15
-  behavior:
-    scaleDown:
-      stabilizationWindowSeconds: 60  # ← Was 300 in all previous experiments
-    scaleUp:
-      stabilizationWindowSeconds: 0   # ← Fast scale-up
-  metrics:
-    - type: Resource
-      resource:
-        name: cpu
-        target:
-          type: Utilization
-          averageUtilization: 60
+targetConnectionsPerPod: 150
+minReplicas: 1
+maxReplicas: 5
+maxScaleUpStep: 2
+maxScaleDownStep: 1
+scaleDownCooldownSeconds: 120
 ```
 
-#### What Happened
+Why no controller code change should be needed:
 
-```
-t=0s:      2 pods. CONNECT phase begins (CONNECT_DURATION=120s).
-t=0–90s:   800 clients ramp up gradually. CPU spikes on initial pods.
-           HPA: 2 → 6 → 10 → 15 replicas. (scaleUp window = 0s, so immediate)
-t=90s:     All 800 connections established, balanced across 15 pods (~53/pod).
-t=120s:    IDLE phase begins (IDLE_MAX_DURATION=240s).
-           Clients stop pinging. CPU: 0%. Connections: 800 (still flat — TCP sessions open).
-t=180s:    60 seconds into IDLE. HPA scale-down stabilization window expires.
-           HPA: "CPU has been < 60% for 60s. Scale down."
-           HPA: 15 → 11 pods. (4 pods sent SIGTERM + removed from endpoints)
-t=180s:    Connections still show 744... (30-second SIGTERM limbo begins)
-t=210s:    SIGKILL fires on the 4 pods. OS kernel RSTs all open TCP sockets.
-           Connections: 744 → ~697. Step-down visible in graph.
-           HPA: "Still 0% CPU." Sends 11 → 7 (4 more pods get SIGTERM).
-t=246s:    SIGKILL again. Connections: ~697 → ~445.
-t=270s+:   7 → 3 → 2 pods. Connections: ~445 → ~79 → 0.
-           All 800 original sessions permanently destroyed.
+```text
+controller asks Prometheus for sum(active_connections)
+MQTT broker exposes active_connections
+therefore the controller does not care whether the protocol is WebSocket or MQTT
 ```
 
-**Why do connections drop in steps, not instantly?** Because of the 30-second SIGTERM grace period. Kubernetes sends SIGTERM, removes the pod from the Service endpoint slice immediately (no new connections will go there), but the OS keeps existing TCP connections alive. Only after 30 seconds does Kubernetes send SIGKILL, which forces the OS to close all file descriptors (including TCP sockets), sending a TCP RST to every connected client. So every "HPA event" you see in the graph is followed by a ~30-second delay before the connections actually fall off the cliff.
+Only change controller code if you intentionally parameterize the metric query or implement drain behavior.
 
-#### The 30-Second Termination Limbo — A Critical Kubernetes Insight
+### MQTT Component 6: Experiments
 
-This was one of the most important empirical discoveries of the entire project. Here are the exact observed timestamps:
+Create:
 
-| HPA Event | Replica Count | Connection count | Time until connections actually drop |
-|-----------|--------------|-----------------|--------------------------------------|
-| Scale-down triggered | 15 → 11 | 744 connections | ~43 seconds |
-| Scale-down triggered | 11 → 7 | 697 connections | ~36 seconds |
-| Scale-down triggered | 7 → 3 | 445 connections | ~36 seconds |
-
-**Why the ~35-second delay?**
-
-When Kubernetes decides to terminate a pod:
-1. It removes the pod from the Service endpoints (no *new* traffic routed to it).
-2. It sends `SIGTERM` to the container process.
-3. The Node.js / Python process receives `SIGTERM` but has no shutdown handler for WebSocket connections — it ignores the signal and continues running.
-4. After `terminationGracePeriodSeconds` (default: **30 seconds**), Kubernetes sends `SIGKILL`.
-5. The process is forcefully killed. All open file descriptors (including TCP sockets) are closed by the OS kernel.
-6. Connected clients receive a TCP RST (connection reset). The disconnect is registered.
-
-This means every user whose connection was on a terminating pod spent up to 30 seconds in a "zombie state" — their connection was effectively doomed, but it hadn't actually died yet. New connections were not being routed to that pod, but their existing connection was still "alive" in a false sense.
-
-**Why this is powerful for the research paper**: The 30-second graceful window exists to allow stateless apps to finish in-flight requests. For WebSocket connections that can last hours, 30 seconds is meaningless. The connection is doomed the moment HPA pulls the trigger.
-
-#### Edge Cases / Caveats
-
-- **Connections don't hit exactly 800**: Due to how Kubernetes load-balancing works, slightly different numbers of connections land on each pod. When a pod with more connections is killed, the step-down is larger.
-- **The IDLE phase relies on `ping_timeout=None`**: Earlier versions of the experiment used a default ping timeout. The `websockets` library sends WebSocket ping frames periodically to check if the connection is alive. Under heavy load, servers were slow to respond to these pings, causing the library to *incorrectly* close connections due to timeout. In the final version, `ping_timeout=None` disables this, preventing false disconnects before HPA even acts.
-- **`CPU_WORK=1` is required for HPA to scale up**: If `CPU_WORK=0`, the server generates no CPU even when clients are sending pings, and HPA would never scale up. B3 is designed to prove that HPA scales up fine (on CPU) but scales down dangerously (oblivious to connections).
-- **The 60-second stabilization window is key**: Without it, HPA would take ~5 minutes to react, making the idle phase impractically long.
-- **Permanent connection loss is intentional**: By programming clients to never reconnect during IDLE, the graph shows a clean, permanent staircase step-down — irrefutable visual evidence of destroyed sessions.
-
----
-
-### 5.7 Experiment C — The Custom StatefulAutoscaler (The Solution)
-
-**Location**: `scripts/run-experiment-c.sh`, `experiments/websocket/experiment-c-stateful/`
-
-#### Goal
-
-Prove that a custom controller that scales **only on connection count** — and uses a cooldown window to resist temporary drops — completely solves every failure mode identified in A through B3.
-
-#### Key Differences from All Previous Experiments
-
-| Parameter | B3 (HPA) | C (Custom Controller) |
-|-----------|----------|----------------------|
-| Scaler | Kubernetes HPA | Custom `StatefulAutoscaler` CRD |
-| Scale signal | CPU utilization | `active_connections` (Prometheus) |
-| `CPU_WORK` | **1** | **0** (server does no CPU work) |
-| Scale-down protection | None | `scaleDownCooldownSeconds: 120` |
-| Reconnection handling | None | Cooldown window keeps pods warm |
-| Connection awareness | **Zero** | **Exact** |
-
-Note: `CPU_WORK=0` is used deliberately. If CPU is always 0% and replicas still scale correctly based on connection count, this definitively proves that the controller is NOT using CPU — it is purely connection-driven.
-
-#### The StatefulAutoscaler CRD
-
-```yaml
-apiVersion: autoscaling.star.io/v1alpha1
-kind: StatefulAutoscaler
-metadata:
-  name: websocket-autoscaler
-spec:
-  targetRef:
-    name: websocket-server        # Which Deployment to scale
-  targetConnectionsPerPod: 100    # Target: max 100 connections per pod
-  minReplicas: 2
-  maxReplicas: 15
-  scaleDownCooldownSeconds: 120   # Wait 120s of silence before scaling down
-  maxScaleDownStep: 2             # Never remove more than 2 pods at once
+```text
+experiments/mqtt/experiment-a-hpa-baseline/
+experiments/mqtt/experiment-b-stateful/
+experiments/mqtt/experiment-c-idle-connections/
 ```
 
-The formula: `desired_pods = ceil(total_active_connections / targetConnectionsPerPod)`
+Each experiment directory should have:
 
-- 800 connections → `ceil(800/100)` = **8 pods**
-- 0 connections starts cooldown → after 120s of silence → scale down
-
-#### The 2-Cycle Restorm Simulation
-
-The experiment is designed to simulate a real-world scenario: a temporary outage (all connections drop to 0) followed by a massive reconnection wave.
-
-```
-CYCLE 1 (t=0 to t=150s):
-  800 clients connect and actively ping.
-  Controller sees 800 connections → scales to 8 pods.
-  Clients stop pinging at t=120s (CPU falls to 0).
-  Controller still sees 800 connections → holds 8 pods. (CPU ignored!)
-
-DROP 1 (t=150s to t=240s):
-  All 800 clients forcefully disconnected (Job deleted).
-  Connections crash to 0.
-  HPA would immediately begin scale-down.
-  Controller: "Connections are 0, but cooldown is 120s. I'll wait."
-  Pods remain at 8. The pods are "warm" — ready to receive.
-
-CYCLE 2 - THE RESTORM (t=240s to t=390s):
-  90 seconds into the gap (cooldown not yet expired!), 800 clients reconnect.
-  Because all 8 pods are still running, clients connect with zero wait.
-  No storms. No oscillation. No delay.
-  Controller: "800 connections → 8 pods. Already correct. Nothing to do."
-
-FINAL DROP (t=390s to t=570s):
-  All clients permanently disconnect.
-  Connections = 0. Cooldown timer starts.
-  120 seconds of absolute silence.
-  Cooldown expires. Controller scales down: 8 → 6 → 4 → 2 pods.
+```text
+README.md
+config.env
+run.sh
+scaler-specific YAML if needed
 ```
 
-#### What Happened (Observed Results)
+Also create wrappers:
 
-- **CPU graph**: Two spikes (active ping phases) then flat 0. **Zero correlation with replica count.**
-- **Connections graph**: Two "blocks" of 800 connections separated by a 90-second gap.
-- **Replicas graph**: Steps up to 8 during Cycle 1. Stays flat at 8 across the entire Drop 1 gap and Cycle 2. Steps down cleanly after the final 120s cooldown expires.
-- **Connection overshoot during restorm**: 854 (slightly above 800) — the controller smoothly scaled to 9 pods to accommodate.
-- **Zero reconnection storms**: No sudden CPU spikes. No oscillation.
-
-#### Head-to-Head Comparison
-
-| Behaviour | HPA (B3) | StatefulAutoscaler (C) |
-|-----------|----------|----------------------|
-| Scale-up signal | CPU (can only see it if `CPU_WORK=1`) | `active_connections` (always visible) |
-| Scale-down signal | CPU drops to 0% | `active_connections` drops AND cooldown expires |
-| Scale-down during brief outage | Immediately starts (60s window) | Suppressed — holds warm pods |
-| Connections surviving scale-down | **None** (all killed) | **All** (scale-down only after connections are gone) |
-| Reconnection storm resistance | **None** | **Complete** |
-| Behaviour when clients idle | Begins scale-down | Holds replicas since connections = 800 |
-| Proof of connection awareness | N/A | Scales correctly with CPU=0% throughout |
-
-#### Edge Cases / Caveats
-
-- **The cooldown sliding window is a critical tuning parameter.** A 120-second cooldown is correct for a short restorm gap. If clients take 5 minutes to reconnect after an outage, the cooldown would expire and pods would be scaled down — causing a scale-up on reconnect. The value must be tuned to the expected reconnection latency of the application.
-- **Connection overshoot to 854**: The restorm brought 854 connections (not exactly 800) because some clients reconnected before others disconnected fully. The controller handled this gracefully by scaling to 9 pods.
-- **`maxScaleDownStep: 2`**: To prevent sudden massive scale-downs (which would still drop connections if timed poorly), the controller limits itself to removing at most 2 pods per reconciliation loop. This prevents large abrupt changes.
-- **The controller queries Prometheus via HTTP**: It uses `http://prometheus.monitoring.svc.cluster.local:9090/api/v1/query?query=sum(active_connections)`. If Prometheus is unreachable, the controller must fail safely (no scale-down) to avoid false 0-connection readings causing premature pod deletion.
-- **The 15-second Prometheus scrape interval introduces lag**: If all 800 connections disconnect simultaneously, the controller might not see 0 connections for up to 15 seconds. During that window, it correctly holds replicas (though it "doesn't know" yet). The cooldown clock doesn't start until the metric reads 0.
-- **`CPU_WORK=0` is essential to the proof**: If the controller scaled correctly only when CPU was high, a skeptic could say "maybe it still uses CPU somehow." Running with `CPU_WORK=0` eliminates this objection.
-
----
-
-### 5.8 Experiment D — HPA with Custom Connection-Count Metric (Baseline)
-
-**Location**: `scripts/run-experiment-d.sh`, `analysis/experiment-d/`
-
-#### Why This Experiment Exists
-
-After proving that the `StatefulAutoscaler` solves the problem, a natural reviewer question is: *"Why not just tell HPA to use connection count as its metric?"* Experiment D answers this directly: yes, using the right metric fixes over-provisioning — but HPA still lacks the connection-context stability window that keeps pods warm during a dropout gap.
-
-#### What Was Set Up
-
-1. **Prometheus Adapter** deployed with a custom rule that translates `sum(active_connections)` into a per-pod metric called `active_connections_per_pod` via the Kubernetes Custom Metrics API.
-2. **HPA** configured to scale on `active_connections_per_pod` with `averageValue: 100` — the same target density as the `StatefulAutoscaler` in Experiment C.
-3. Same two-cycle restorm workload: 800 clients, 90-second DROP 1 gap, `CPU_WORK=0`.
-
-```yaml
-# HPA for Experiment D
-apiVersion: autoscaling/v2
-kind: HorizontalPodAutoscaler
-spec:
-  metrics:
-    - type: Pods
-      pods:
-        metric:
-          name: active_connections_per_pod
-        target:
-          type: AverageValue
-          averageValue: "100"
-  minReplicas: 2
-  maxReplicas: 15
-```
-
-#### What It Proves
-
-| Question | Answer from Exp D |
-|----------|------------------|
-| Can HPA scale correctly on connection count? | **Yes** — scales to ~8 pods (not 15) |
-| Does HPA hold pods warm during the 90s DROP 1 gap? | **No** — scales down to minReplicas=2 |
-| Do CYCLE 2 clients experience disruption? | **Yes** — must wait for re-provisioning |
-
-**Key insight**: Metric choice fixes over-provisioning. But _lifecycle_ — knowing when it's _safe_ to scale down — requires a stabilization mechanism that HPA cannot natively express for connection-oriented workloads.
-
-#### Status: Multi-Run Pending
-
-A single run has been completed. **5-run multi statistics (mean ± std) are pending.**
-See the `[PLACEHOLDER]` values in `Paper-Latex/paper.tex` → `\subsection{Experiment D}` for where to fill in data once `scripts/run-multi.sh` has been run 5× for this configuration.
-
----
-
-### 5.9 Experiment E — KEDA Baseline
-
-**Location**: `scripts/run-experiment-e.sh`, `analysis/experiment-e/`
-
-#### Why This Experiment Exists
-
-**KEDA** (Kubernetes Event-Driven Autoscaling) is a popular open-source project that extends HPA with support for custom event sources and Prometheus metrics. It has a `cooldownPeriod` parameter that looks like it might solve the exact same problem as `scaleDownCooldownSeconds` in our controller.
-Experiment E honestly tests whether KEDA's cooldown is equivalent to our mechanism, or whether there are meaningful differences.
-
-#### What Was Set Up
-
-KEDA v2.13.0 installed cluster-wide. A `ScaledObject` targeting the WebSocket Deployment:
-
-```yaml
-apiVersion: keda.sh/v1alpha1
-kind: ScaledObject
-metadata:
-  name: websocket-keda-scaler
-spec:
-  scaleTargetRef:
-    name: websocket-server
-  minReplicaCount: 2
-  maxReplicaCount: 15
-  cooldownPeriod: 120      # ← matches scaleDownCooldownSeconds: 120 from Exp C
-  triggers:
-    - type: prometheus
-      metadata:
-        serverAddress: http://prometheus.monitoring.svc.cluster.local:9090
-        metricName: active_connections
-        threshold: "100"
-        query: sum(active_connections)
-```
-
-#### KEDA vs StatefulAutoscaler: What Is Actually Different
-
-| Feature | KEDA | StatefulAutoscaler |
-|---------|------|-------------------|
-| Prometheus trigger | ✅ Yes | ✅ Yes |
-| Cooldown period | ✅ `cooldownPeriod` param | ✅ `scaleDownCooldownSeconds` |
-| High-water-mark window | ❌ No — adjusts `spec.minReplicas` floor, doesn't hold the high-water mark exactly | ✅ Full sliding-window max over history |
-| `maxScaleDownStep` rate limiting | ❌ Not exposed | ✅ Explicit per-cycle bound |
-| Deterministic convergence bound | ❌ Depends on HPA internals | ✅ `ceil((current-desired)/maxScaleDownStep)` cycles |
-| TCP RST / 30s limbo awareness | ❌ Not modeled | ✅ Documented and designed around |
-
-**Key finding**: KEDA with matched `cooldownPeriod` provides partial pod preservation during DROP 1 — better than plain CPU HPA, but not a full warm-bridge equivalent to the `StatefulAutoscaler`. KEDA updates `spec.minReplicas` dynamically but doesn't implement a high-water-mark sliding window over per-cycle desired counts.
-
-#### Status: Multi-Run Pending
-
-A single run has been completed. **5-run multi statistics are pending.**
-See `[PLACEHOLDER]` values in `Paper-Latex/paper.tex` → `\subsection{Experiment E}` for where to fill in results.
-
----
-
-### 5.10 Failure Mode Experiments — Where the System Breaks
-
-**Location**: `scripts/run-failure-scenarios.sh`, `analysis/failure-scenarios/`
-
-Three adversarial scenarios were run specifically to find the edges of the `StatefulAutoscaler`'s operational envelope. A research paper that only shows the happy path is less credible. These failure scenarios make the paper honest.
-
-#### Failure Scenario 1: Metric Staleness (60s Scrape Interval)
-
-**Setup**: Prometheus `scrape_interval` bumped from 15s to 60s. Same Experiment C workload.
-
-**What happened**:
-- Controller reacted with up to 60s lag (one scrape cycle) vs. 15s normally.
-- No connection loss — all 8 pods remained warm through DROP 1 because the stabilization window absorbed the scrape lag.
-- The controller degraded gracefully to a 60-second reaction lag rather than failing.
-
-**Danger zone**: If scrape interval > `scaleDownCooldownSeconds`, the cooldown would expire before fresh metrics arrived — potentially triggering premature scale-down. This invariant must be maintained: `scaleDownCooldownSeconds > scrape_interval`.
-
-**Write-up in paper**: Section `\ref{sec:failure_analysis}`, Failure Scenario 1.
-
----
-
-#### Failure Scenario 2: Instantaneous Connection Spike (No Ramp)
-
-**Setup**: Removed the linear stagger from the load generator. All 800 clients connected simultaneously to 2 initial pods.
-
-**What happened**:
-- Controller correctly computed `ceil(800/100) = 8` pods on the next scrape cycle (15s later).
-- During those 15s, 2 pods had to absorb all 800 connection establishment requests — OS `listen()` backlog was observable.
-- Pod scheduling introduced a 22±4 second lag before all 8 pods were ready.
-- No connection loss (OS queued the connections), but connection latency spiked during the lag.
-
-**Root cause**: Kubernetes scheduling latency, not controller logic. Mitigated by setting `minReplicas` higher or using rate-based proactive scaling.
-
-**Write-up in paper**: Section `\ref{sec:failure_analysis}`, Failure Scenario 2.
-
----
-
-#### Failure Scenario 3: Prometheus Killed Mid-Experiment
-
-**Setup**: During an active run (800 connections, 8 pods), the Prometheus pod was deleted:
-```bash
-kubectl delete pod -n monitoring -l app=prometheus
-```
-Prometheus auto-restarted via its Deployment. 2-minute outage window observed.
-
-**What happened**:
-- Controller's `queryPrometheus()` returned errors every reconciliation cycle.
-- Safe-default behaviour: controller held replicas at 8 (current value). Did NOT scale down.
-- After Prometheus recovered (~2 minutes), controller resumed normally.
-- No connection loss throughout.
-
-**Remaining risk**: If the outage is longer than `scaleDownCooldownSeconds` AND connections simultaneously reached 0, the window would eventually expire with stale/missing data. This is an acknowledged limitation in the paper.
-
-**Write-up in paper**: Section `\ref{sec:failure_analysis}`, Failure Scenario 3.
-
----
-
-## 6. The Custom Controller — Architecture Deep Dive
-
-The custom controller lives in `controller/` and is built using **Kubebuilder** — a Go framework for building Kubernetes operators.
-
-### How a Kubernetes Controller Works (Conceptually)
-
-```
-Observe current state → Compare with desired state → Act to reconcile
-```
-
-This is called the **reconciliation loop**. The controller runs this loop continuously (every few seconds). In our case:
-
-- **Observe**: Query Prometheus for `sum(active_connections)`.
-- **Compare**: Calculate `desired_pods = ceil(connections / targetConnectionsPerPod)`. Compare with current replica count.
-- **Act**: If different, patch the Deployment's `spec.replicas`.
-
-### Controller Stability Properties (Formal Analysis)
-
-This is added to the paper in `\subsection{Controller Design and Stability Properties}`. Here's how to think about it as an engineer:
-
-**The controller is a discrete-time proportional controller with hysteresis.**
-
-The three-step loop (Observe → Compare → Act) mirrors what HPA does, but with two key upgrades:
-
-1. **Right signal**: Uses `active_connections` instead of CPU — the metric that directly encodes what you care about protecting.
-2. **Hysteresis via the sliding window**: The scale-down condition has a "dead zone" — even if math says you could scale down, the cooldown window suppresses that decision until the window's high-water mark decays. This prevents the oscillate-oscillate-oscillate pattern.
-
-**Scale-down convergence formula** (think of this like a worst-case estimate):
-```
-ceil((current_replicas - desired_replicas) / maxScaleDownStep) cycles
-```
-Each cycle ≈ 15 seconds. Example: going from 8 pods to 2 pods with `maxScaleDownStep=2`:
-```
-ceil((8 - 2) / 2) = 3 cycles = ~45 seconds
-```
-This is the maximum time it will take to scale down once the cooldown expires. It is bounded and predictable — unlike HPA which can make large jumps.
-
-**Scale-up is unbounded (no step limit)**: The controller can jump from 2 to 8 replicas in a single cycle if connections spike. Only scale-down is rate-limited to protect existing sessions.
-
-### Key Files
-
-|------|---------|
-| `controller/api/v1alpha1/statefulautoscaler_types.go` | Defines the Go struct for the CRD (what fields `StatefulAutoscaler` has) |
-| `controller/internal/controller/statefulautoscaler_controller.go` | The reconciliation loop |
-| `controller/internal/controller/prometheus.go` | HTTP client to query Prometheus API |
-| `controller/config/crd/` | Auto-generated YAML for the CRD (run `make manifests`) |
-| `controller/config/samples/` | Example `StatefulAutoscaler` YAML you can apply |
-
-### The Reconciliation Loop (Simplified)
-
-```go
-func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) {
-    // 1. Load the StatefulAutoscaler CR
-    autoscaler := &StatefulAutoscaler{}
-    r.Get(ctx, req.NamespacedName, autoscaler)
-
-    // 2. Query Prometheus for total connections
-    totalConnections := queryPrometheus("sum(active_connections)")
-
-    // 3. Calculate desired replicas
-    desired := int32(math.Ceil(
-        float64(totalConnections) /
-        float64(autoscaler.Spec.TargetConnectionsPerPod),
-    ))
-    desired = clamp(desired, autoscaler.Spec.MinReplicas, autoscaler.Spec.MaxReplicas)
-
-    // 4. Scale-down cooldown logic
-    if desired < currentReplicas {
-        if timeSinceLastConnectionDrop < autoscaler.Spec.ScaleDownCooldownSeconds {
-            // Don't scale down yet — wait for cooldown
-            return
-        }
-    }
-
-    // 5. Apply maxScaleDownStep limit
-    if currentReplicas - desired > autoscaler.Spec.MaxScaleDownStep {
-        desired = currentReplicas - autoscaler.Spec.MaxScaleDownStep
-    }
-
-    // 6. Patch the Deployment
-    deployment.Spec.Replicas = &desired
-    r.Update(ctx, deployment)
-}
-```
-
-### Building and Deploying the Controller
-
-```bash
-# In the controller/ directory:
-
-# Generate CRD manifests and deepcopy functions
-make manifests generate
-
-# Build the Docker image
-make docker-build IMG=localhost/stateful-autoscaler:latest
-
-# Load the image into the kind cluster (no push needed for local testing)
-kind load docker-image localhost/stateful-autoscaler:latest
-
-# Install the CRD into the cluster
-make install
-
-# Deploy the controller
-make deploy IMG=localhost/stateful-autoscaler:latest
-
-# Apply a StatefulAutoscaler resource
-kubectl apply -f config/samples/statefulautoscaler.yaml
-```
-
-### RBAC — Why the Controller Needs Permissions
-
-The controller needs explicit permission to:
-- Read `StatefulAutoscaler` CRs (to know its config).
-- Read and Update `Deployments` (to change replica count).
-- Read `Pods` (to count running replicas).
-
-These permissions are declared as annotations in the Go code:
-```go
-// +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;update;patch
-// +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch
-```
-Running `make manifests` generates the corresponding `ClusterRole` YAML automatically.
-
----
-
-## 7. Phase 2 — MQTT Experiments (Future Work)
-
-**Location**: `md/mqtt-experiment-plan.md`, `workloads/mqtt/`, `load-generator/mqtt-client/`
-
-### Why MQTT?
-
-The WebSocket experiments proved the problem and the solution for one protocol. MQTT generalises the argument to a second, industrially significant protocol. If the same failure modes appear with MQTT and the same controller fixes them, the research claim becomes much stronger.
-
-### What is MQTT (in this context)?
-
-MQTT clients connect to a **broker** (a server) and subscribe to topics. Each client maintains a persistent TCP session with the broker. This is identical in structure to WebSockets from the scaling perspective: N devices connected = N persistent sessions on the broker pods.
-
-### Architecture
-
-A **custom Python MQTT broker** is being built using the `amqtt` library (since vanilla Mosquitto does not expose Prometheus `/metrics` or a `/drain` endpoint). This mirrors the WebSocket server architecture exactly.
-
-```python
-# workloads/mqtt/app/broker.py
-# MQTT on port 1883 (via amqtt)
-# /metrics on port 8080 → exposes active_connections
-# /drain on port 8080 → stops accepting new connections
-```
-
-### Three Planned MQTT Experiments
-
-| Experiment | Scaler | Research Question |
-|-----------|--------|-------------------|
-| **MQTT-A** (HPA Baseline) | CPU HPA | Does HPA disrupt active MQTT sessions during scale-down? |
-| **MQTT-B** (StatefulAutoscaler) | Custom controller | Does the STAR controller scale MQTT brokers proportionally to connections without disruption? |
-| **MQTT-C** (Idle Connections) | Both compared | Does HPA waste resources when MQTT clients are idle, while STAR holds replicas steady? |
-
-### Expected Outcomes
-
-- MQTT-A will replicate the same failures as WebSocket B3: HPA kills brokers holding live device sessions.
-- MQTT-B will replicate the same success as WebSocket C: controller holds brokers alive until devices disconnect.
-- MQTT-C will quantify resource waste: HPA drifts to minReplicas when devices are idle; STAR holds correct replica count.
-
-### Key Technical Challenge
-
-MQTT session state (QoS level, subscriptions, retained messages) is stored per-connection. If a broker pod is killed, the device loses its subscribed topics and must re-subscribe. For QoS 1/2 messages, unacknowledged messages may be lost or duplicated. This is arguably worse than WebSocket disconnects for IoT applications.
-
-### File Structure (to be created)
-
-```
-workloads/mqtt/app/broker.py         ← Custom Python MQTT broker
-load-generator/mqtt-client/client.py ← MQTT load generator
-experiments/mqtt/experiment-a/run.sh
-experiments/mqtt/experiment-b/run.sh
-experiments/mqtt/experiment-c/run.sh
+```text
 scripts/run-experiment-mqtt-a.sh
 scripts/run-experiment-mqtt-b.sh
 scripts/run-experiment-mqtt-c.sh
+```
+
+### MQTT-A: HPA Baseline
+
+What:
+
+- Run MQTT broker with CPU-based HPA.
+- Connect many mostly idle MQTT clients.
+- Observe HPA behavior.
+
+Why:
+
+- To reproduce the core failure with MQTT.
+
+Expected:
+
+- CPU remains low.
+- HPA may scale down.
+- Clients on removed pods disconnect.
+- `active_connections` drops.
+
+What to collect:
+
+- pods over time,
+- HPA status,
+- CPU,
+- `active_connections`,
+- load generator logs.
+
+Quiz:
+
+1. Why should idle MQTT clients produce little CPU?
+2. What should HPA incorrectly conclude?
+3. What metric proves sessions were lost?
+
+Answers:
+
+1. They mostly keep a TCP session alive without frequent messages.
+2. That extra pods are unnecessary.
+3. A drop in `active_connections` correlated with replica scale-down.
+
+### MQTT-B: STAR Controller
+
+What:
+
+- Run MQTT broker under `StatefulAutoscaler`.
+- Connect many clients.
+- Reduce clients later.
+- Observe controlled scale-up and scale-down.
+
+Why:
+
+- To prove STAR works for MQTT using the same `active_connections` abstraction.
+
+Expected:
+
+- Replica count follows connection count.
+- Scale-down waits for cooldown.
+- No sudden connection drop during protected periods.
+
+What to collect:
+
+- pods over time,
+- StatefulAutoscaler status,
+- CPU,
+- `active_connections`,
+- broker logs,
+- load generator logs.
+
+Quiz:
+
+1. Why does STAR not need MQTT-specific controller logic?
+2. What should `ceil(600 / 150)` equal?
+3. Why keep `maxScaleDownStep` small?
+
+Answers:
+
+1. It only needs the shared metric `active_connections`.
+2. 4 replicas.
+3. To avoid terminating too many broker pods at once.
+
+### MQTT-C: Idle HPA vs STAR Side-by-Side
+
+What:
+
+- Run the same idle MQTT workload twice:
+  - once with CPU-HPA,
+  - once with STAR.
+
+Why:
+
+- To make the comparison obvious and reviewer-friendly.
+
+Expected:
+
+- HPA side: low CPU causes unsafe scale-down.
+- STAR side: active connections keep enough replicas alive.
+
+What to collect:
+
+- side-by-side replica and connection timelines,
+- disconnection logs,
+- pod_seconds,
+- connection loss count.
+
+Quiz:
+
+1. Why is MQTT-C the strongest MQTT experiment?
+2. Why should `PING_INTERVAL=120` be useful?
+3. What would show STAR winning?
+
+Answers:
+
+1. It directly compares HPA and STAR on the same idle IoT-style workload.
+2. It simulates sleeping devices that keep sessions but rarely publish.
+3. STAR preserves active connections while HPA loses them or scales unsafely.
+
+### MQTT Component 7: Analysis
+
+Create:
+
+```text
+analysis/mqtt/parse_logs_mqtt.py
 analysis/mqtt/plot_experiment_mqtt.py
 ```
 
----
+Parser should produce CSVs like:
 
-## 8. Edge Cases and Caveats
-
-This section collects all the non-obvious behaviours encountered across this project, from infrastructure quirks to protocol-level subtleties.
-
-### Infrastructure & Kubernetes
-
-#### 1. The 30-Second Termination Limbo (Critical)
-When HPA scales down, Kubernetes sends `SIGTERM` and waits `terminationGracePeriodSeconds` (default 30s) before `SIGKILL`. During those 30 seconds, the pod is removed from Service endpoints (no new traffic) but existing connections stay alive. After 30 seconds, `SIGKILL` destroys everything. This means every "HPA scale-down event" in the graphs is followed by a ~30-second delay before you see connections drop. **This is not an experiment bug — it is core Kubernetes behaviour.**
-
-**Implication for the paper**: Even Kubernetes's own graceful shutdown mechanism fails to protect persistent connections, because it doesn't know there *are* persistent connections to protect.
-
-#### 2. The `kind` Cluster is Single-Machine
-`kind` (Kubernetes in Docker) runs all the "nodes" as Docker containers on a single machine. This means:
-- CPU resource measurements are relative to the host machine.
-- In a real multi-node cluster, pod scheduling would be different.
-- Network latency between "nodes" is near-zero (all localhost).
-- Results are directionally correct but absolute CPU numbers would differ on real clusters.
-
-#### 3. Metrics Server Patch Required for Kind
-The default `metrics-server` deployment has TLS validation enabled for kubelet — kubelet in `kind` uses a self-signed cert that metrics-server rejects. The `--kubelet-insecure-tls` flag is required for Kind clusters. **Never use this flag in production.**
-
-#### 4. HPA Has a 15-Second Sync Loop
-Even with `scrape_interval=15s` on metrics-server, HPA only re-evaluates every 15 seconds by default. This means worst-case scaling latency is 30 seconds (15s metrics lag + 15s HPA sync lag).
-
-#### 5. HPA Minimum Replicas during Scale-Down
-HPA will never scale below `minReplicas` (set to 2 in all experiments). This means even with 0 connections, 2 pods are always running. This is intentional — having 0 pods means a new connection would have no server to connect to at all.
-
----
-
-### WebSocket Protocol Edge Cases
-
-#### 6. WebSocket Ping/Pong Frames (`ping_timeout=None`)
-The `websockets` Python library automatically sends WebSocket-level ping frames to detect dead connections. If the server is under heavy load and responds slowly to pings, the client will conclude the connection is dead and close it. In early B3 experiments, this caused connections to drop from 800 to 744 before HPA even acted — making it look like connections were dropping for a different reason. **Fix**: Set `ping_timeout=None` in the client to disable this mechanism. Only use this in controlled experiments where you know the server is alive.
-
-#### 7. Connection Overshoot During Reconnection Storms
-In B2-Instrumented, `active_connections` spiked to 1,215 when the target was 800. This happens because:
-- 800 clients disconnect and immediately reconnect.
-- New connections arrive faster than the server cleans up old `CLOSE_WAIT` TCP states.
-- Momentarily, both old (dead) and new (alive) connection objects exist in the server's memory.
-
-**Implication**: During a reconnection storm, your server may briefly handle *more* connections than your replica count was sized for, potentially degrading performance for everyone.
-
-#### 8. Load Balancing is Not Perfect
-Kubernetes routes new connections to pods via round-robin or random selection at the Service level. Over time, connections distribute roughly evenly, but not perfectly. Some pods may hold 60 connections while others hold 45. When a pod with 60 connections is killed, you lose 60; when one with 45 is killed, you lose 45. This causes variability in the size of connection drop "steps" in the graphs.
-
----
-
-### Custom Controller Edge Cases
-
-#### 9. Prometheus Unreachability
-The controller queries Prometheus at every reconciliation cycle. If Prometheus is temporarily unreachable (crash, network blip), the controller receives an error. **Safe default**: do not scale down if Prometheus is unreachable. An errored query should be treated as "unknown, not 0." If treated as 0, a Prometheus restart could trigger a mass pod deletion.
-
-#### 10. The Cooldown Timer is Per-Controller, Not Per-Pod
-The `scaleDownCooldownSeconds` is a single sliding window for the entire deployment, not per-pod. If connections drop from 800 to 400 (not 0), the cooldown starts for the 400-connection delta. However, if connections recover to 800 within the cooldown, the timer resets. If connections never recover to 400 after the cooldown, the controller scales down by the appropriate amount.
-
-#### 11. Controller Restart Loses Cooldown State
-The cooldown window is stored in memory (not persisted to etcd or status subresource, unless explicitly implemented). If the controller Pod crashes and restarts, the cooldown timer resets to 0. This could allow a premature scale-down right after a controller restart if connections happen to be at 0.
-
-**Fix**: Store the last-active timestamp in the `StatefulAutoscaler` status field so it survives restarts. This is a known open improvement.
-
-#### 12. The Controller Conflicts with HPA
-If both HPA and StatefulAutoscaler are deployed for the same Deployment, they will fight — both will try to set `spec.replicas`, and the last writer wins. Always delete the HPA before applying StatefulAutoscaler (this is handled in `run-experiment-c.sh` automatically).
-
-#### 13. `maxScaleDownStep` Can Slow Emergency Scale-Down
-If traffic permanently drops from 800 to 0 connections and `maxScaleDownStep=2`, the controller will scale down by 2 pods per reconciliation cycle (every ~15 seconds). Going from 8 to 2 pods takes `(8-2)/2 * 15s = 45 seconds`. During this time, 6 pods are running idle. This wastes resources but is safe (no connection drops since connections are already 0).
-
----
-
-### Analysis and Measurement Edge Cases
-
-#### 14. Log Timestamps are Wall-Clock, Not Cluster-Clock
-The experiment scripts collect logs using `date +%s%3N` (Unix milliseconds). If the host clock drifts or the machine sleeps, log timestamps may be inconsistent. When correlating `cpu.log`, `connections.log`, and `hpa.log`, always check that timestamps are monotonically increasing.
-
-#### 15. Prometheus Scrape Timing Creates Step Functions in Plots
-Because Prometheus scrapes every 15 seconds, all connection metrics appear as step functions in plots (values jump rather than smoothly changing). The true connection count between scrapes is unknown. When a connection drop appears to take 36 seconds, it might have actually taken 30 seconds but the scrape happened 6 seconds after the fact.
-
----
-
-## 9. Summary Evidence Chain
-
-The experiments form a deliberate logical progression. Each one answers a specific question and motivates the next:
-
-```
-[Base Paper] KRM:
-  CPU-based HPA works for stateless HTTP, but has scrape latency.
-  → Insight: metrics freshness matters.
-
-[Base Paper] PCM:
-  Prometheus custom metrics solve the latency. Hybrid metrics eliminate saturation.
-  → Insight: better signals → better scaling. But this only helps STATELESS apps.
-
-[Experiment A] CPU HPA + WebSockets (ideal conditions):
-  HPA CAN scale WebSockets if every connection generates CPU.
-  → This is an artificial scenario. Real WebSocket workloads are mostly idle.
-
-[Experiment B1] CPU HPA + Cyclic Churn:
-  HPA gets stuck at maxReplicas. Cannot scale down quickly enough.
-  → HPA over-provisions catastrophically under real cyclic workloads.
-
-[Experiment B2 Extended] CPU HPA + Forced Scale-Down:  ⚠️  PILOT RUN — NOT IN PAPER
-  When HPA finally does scale down, it kills live connections.
-  → Reconnection storms qualitatively observed. BUT no Prometheus metrics attached.
-  → Cannot publish: no connection counts, no storm rates, no overshoot numbers.
-  → This pilot's only job was to confirm the failure mode is real enough to merit
-     the effort of setting up Prometheus. It succeeded at that job.
-  → Superseded entirely by B2 Instrumented.
-
-[Experiment B2 Instrumented] CPU HPA + Quantification:  ← This is the one in the paper
-  Reconnection storms measured: up to 1,400 connections/second.
-  Connection overshoot to 1,215 (above 800 target).
-  → HPA + persistent connections = quantified chaos.
-
-[Experiment B3] CPU HPA + Short Stabilization Window:
-  With 60s window, scale-down happens visibly fast.
-  30-second termination limbo documented.
-  Permanent connection drop staircase proven.
-  → The fatal flaw is definitively demonstrated.
-
-[Experiment C] Custom StatefulAutoscaler:
-  Scales on connections, not CPU.
-  Holds pods warm during 90-second outage gap.
-  Handles 800-connection restorm with zero disruption.
-  No reconnection storms. No oscillation. No connection drops.
-  → The problem is completely solved for our primary design.
-
-[Experiment D] HPA + Custom Connection-Count Metric (Baseline):
-  Given the RIGHT metric (active_connections_per_pod), HPA scales to 8 pods (not 15).
-  BUT: HPA still scales down during the 90-second DROP 1 gap.
-  CYCLE 2 clients must wait for re-provisioning. Disruption not fully eliminated.
-  → Metric choice is necessary but not sufficient. Lifecycle policy matters too.
-  ⚠️ Multi-run (5×) results pending. Paper has [PLACEHOLDER] values.
-
-[Experiment E] KEDA Baseline:
-  KEDA with cooldownPeriod=120 partially holds pods warm.
-  Better than plain CPU HPA, approaches StatefulAutoscaler behaviour.
-  But: no maxScaleDownStep, no TCP-RST window modeling, not a full warm bridge.
-  → KEDA is a close competitor; differentiators are control granularity and explicitness.
-  ⚠️ Multi-run (5×) results pending. Paper has [PLACEHOLDER] values.
-
-[Failure Scenarios] Adversarial boundary tests:
-  F1 (60s scrape interval): System degrades gracefully; no connection loss.
-  F2 (Instantaneous spike): Scheduling latency is binding constraint, not controller.
-  F3 (Prometheus down 2min): Safe-default hold; no scale-down; no connection loss.
-  → The system's operational envelope is now explicitly documented.
-
-[Future: MQTT] Generalisation:
-  Same problem, same solution, different protocol.
-  → The research conclusion generalises beyond WebSockets.
+```text
+time_s, replicas, active_connections, cpu
 ```
 
+Plotter should produce:
+
+- active connections over time,
+- replicas over time,
+- combined plot,
+- HPA vs STAR side-by-side plot for MQTT-C.
+
+Acceptance criteria:
+
+- Plots clearly show when load starts and stops.
+- Replica changes are readable.
+- Connection drops are visible.
+- Summary metrics are written to a CSV.
+
+### MQTT Final Implementation Checklist
+
+```text
+[x] Read `md/mqtt-experiment-plan.md` fully.
+[x] Read WebSocket instrumented server.
+[x] Implement custom MQTT broker.
+[x] Add broker Dockerfile and requirements.
+[x] Implement MQTT load generator.
+[x] Add load generator Dockerfile and requirements.
+[x] Update MQTT Deployment and Service.
+[x] Add MQTT HPA YAML.
+[ ] Verify Prometheus can scrape MQTT `/metrics`.
+[x] Add StatefulAutoscaler CR for MQTT.
+[x] Create MQTT-A experiment folder and run script.
+[x] Create MQTT-B experiment folder and run script.
+[x] Create MQTT-C experiment folder and run script.
+[x] Add wrapper scripts in `scripts/`.
+[x] Add MQTT parser and plotter.
+[ ] Run a 10-client smoke test.
+[ ] Run MQTT-A.
+[ ] Run MQTT-B.
+[ ] Run MQTT-C.
+[ ] Generate plots.
+[ ] Summarize results in `md/` and update paper plan.
+```
+
+Next steps guide: `md/mqtt-next-steps.md`
+
+### MQTT "Done" Definition
+
+MQTT work is done when:
+
+- broker exposes correct metrics,
+- load generator can hold hundreds of clients,
+- Prometheus query `sum(active_connections)` works,
+- STAR controller scales MQTT broker without controller code changes,
+- MQTT-A shows HPA failure or clearly explains if the failure does not appear,
+- MQTT-B shows STAR behavior,
+- MQTT-C compares HPA and STAR on idle clients,
+- raw logs and processed plots are saved,
+- the intern can explain every result without reading from notes.
+
 ---
 
-## 10. Key Numbers Across All Experiments
+## Common Mistakes to Avoid
 
-The table below shows all experiments. D and E results marked `[PENDING]` until 5-run multi-experiment data is collected.
+### Mistake 1: Thinking CPU Low Means No Users
 
-| Metric | Exp A | Exp B1 | ~~B2-ext~~ *(pilot)* | Exp B2-inst | Exp B3 | Exp C | Exp D *(N=1)* | Exp E *(N=1)* |
-|--------|-------|--------|-----------|------------|--------|-------|--------|------|
-| **In paper?** | ✅ | ✅ | ❌ Pilot | ✅ | ✅ | ✅ | ✅ (pending multi) | ✅ (pending multi) |
-| Scaler | HPA (CPU) | HPA (CPU) | HPA (CPU) | HPA (CPU) | HPA (CPU) | **Custom** | HPA (conn metric) | KEDA |
-| CPU_WORK | 1 | 1 | 1 | 1 | 1 | **0** | 0 | 0 |
-| Scale-down window | 5 min | 5 min | 5 min | 60s | 60s | N/A (120s cooldown) | 300s (default) | 120s cooldownPeriod |
-| Target connections | 400 | 500 | ~500 | 800 | 800 | 800 | 800 | 800 |
-| Peak connections seen | 388 | 419 | ~500 (no metric) | **1,215\*** | ~800 | 854 | [PENDING] | [PENDING] |
-| Peak replicas | 5 | **15** | 10 | **15** | 8–15 | **8–9** | ~8–9 | ~8–9 |
-| Reconnection storm | ❌ No | ❌ No | ✅ Yes (unquantified) | ✅ **1,400/s** | ✅ Yes | **❌ None** | [PENDING] | [PENDING] |
-| Connections killed | 0 | 0 | Many (unmeasured) | Many (measured) | **All** | **0** | [PENDING] | [PENDING] |
-| Holds pods through 90s gap | N/A | N/A | N/A | N/A | N/A | **✅ Yes (8 pods)** | ❌ No (scales to 2) | Partial |
-| Connection-aware | ❌ | ❌ | ❌ | ❌ | ❌ | **✅** | ✅ (metric only) | ✅ (metric+cooldown) |
+For this project, CPU low often means users are idle, not absent.
 
-\* B2-inst overshoot above 800 due to reconnection storm creating zombie connections.
+### Mistake 2: Calling All Connection Loss "Network Noise"
+
+Check whether drops align with HPA scale-down. If yes, they are likely caused by pod termination.
+
+### Mistake 3: Treating Pod-Seconds as Always Good When Lower
+
+Lower pod_seconds can mean efficiency, but it can also mean capacity was removed too early.
+
+### Mistake 4: Saying "Zero Connection Loss" Too Broadly
+
+Use careful language:
+
+```text
+No connection loss was observed in controlled valid runs.
+```
+
+Do not say:
+
+```text
+The system guarantees zero connection loss.
+```
+
+### Mistake 5: Forgetting KEDA
+
+Always mention KEDA as a serious baseline. The paper's contribution is stronger when it honestly compares against it.
+
+### Mistake 6: Assuming Drain Is Fully Implemented
+
+Check code. The API has drain fields and workloads can expose `/drain`, but current controller behavior must be verified before claiming drain-based graceful migration.
 
 ---
 
-## 11. Glossary
+## Final Master Quiz
 
-| Term | Definition |
-|------|-----------|
-| **KEDA** | Kubernetes Event-Driven Autoscaling. A popular open-source scaler that wraps HPA and adds Prometheus trigger support with a `cooldownPeriod`. Experiment E baseline. |
-| **Active Connection** | An open, established WebSocket or MQTT TCP session between a client and a server pod. Consuming memory and file descriptors on the server. |
-| **Cooldown Window** | A time period during which the custom controller suppresses scale-down actions, despite connection count being low, to avoid prematurely destroying capacity before clients reconnect. |
-| **CRD** | Custom Resource Definition. Extends Kubernetes with new object types. The `StatefulAutoscaler` is a CRD. |
-| **HPA** | Horizontal Pod Autoscaler. Built-in Kubernetes controller that adjusts pod replica count based on metrics (usually CPU). |
-| **kind** | Kubernetes in Docker. Runs a fake multi-node cluster entirely on your laptop. |
-| **KRM** | Kubernetes Resource Metrics. The native CPU/memory metrics pipeline (via metrics-server). |
-| **Kubebuilder** | A Go framework for building Kubernetes operators (custom controllers). |
-| **Leading Indicator** | A metric that signals workload *before* it fully manifests (e.g., http_requests_per_second spikes before CPU does). |
-| **Lagging Indicator** | A metric that signals workload *after* it already happened (e.g., CPU is high because requests already arrived). |
-| **maxScaleDownStep** | A safety parameter limiting how many pods the controller can remove in a single reconciliation cycle. |
-| **Metrics Server** | A K8s add-on that collects CPU/memory from each node/pod via the kubelet API. Required for HPA. |
-| **MQTT** | Message Queuing Telemetry Transport. A publish-subscribe protocol for IoT devices. Persistent connections to a broker. |
-| **Operator** | A Kubernetes application that manages other applications: watches resources and takes automated action. |
-| **PCM** | Prometheus Custom Metrics. Using Prometheus (instead of metrics-server) as the HPA signal source. |
-| **Pod** | The smallest K8s unit. Wraps one or more containers. One running instance of your application. |
-| **Prometheus** | Open-source metrics collection and time-series storage system. Scrapes `/metrics` endpoints from applications. |
-| **RBAC** | Role-Based Access Control. Kubernetes permission system. |
-| **Reconnection Storm** | When many clients simultaneously reconnect after a server-side disconnection event, causing a burst of CPU and network load. |
-| **Reconciliation Loop** | The "observe → compare → act" loop that a Kubernetes controller runs continuously. |
-| **Replicas** | The number of identical pod instances running for a Deployment. HPA adjusts this number. |
-| **SIGKILL** | Forceful process termination. No cleanup possible. All open connections die instantly. |
-| **SIGTERM** | Polite process shutdown request. The process can clean up (but our servers ignore it for WebSocket connections). |
-| **Staircase Effect** | When a long Prometheus scrape interval causes HPA to see the same stale metric value for multiple consecutive sync cycles, generating discrete "staircase" steps in the replica count instead of a smooth curve. |
-| **StatefulAutoscaler** | The custom Kubernetes CRD and controller built in this project. Scales deployments based on active connection count from Prometheus. |
-| **Stateful Workload** | An application that maintains per-client session state across multiple requests/messages (WebSocket, MQTT, gRPC streaming). |
-| **Stateless Workload** | An application that handles each request independently with no memory of prior requests (REST API, HTTP server). |
-| **Stabilization Window** | The duration HPA waits before acting on a scaling decision, to prevent over-reaction to transient metric changes. |
-| **terminationGracePeriodSeconds** | Kubernetes setting (default 30s) for how long to wait after SIGTERM before sending SIGKILL to a terminating pod. |
-| **WebSocket** | A protocol providing full-duplex persistent communication over a single TCP connection. |
-| **Zombie Connection** | A live WebSocket/MQTT connection on a pod that is in `Terminating` state — the connection is doomed but not yet dead. |
+Questions:
+
+1. What is the core mismatch between HPA and persistent connections?
+2. Why does Experiment A matter if later experiments show HPA failing?
+3. What is the main failure in B1?
+4. What metric measures reconnection storm rate?
+5. Why is B3 more severe than B2?
+6. What two things make StatefulAutoscaler different from "just use connection count"?
+7. Why is Experiment D important?
+8. Why is KEDA important?
+9. What must MQTT expose for the existing controller to work?
+10. What should the controller do when Prometheus is unreachable?
+
+Answers:
+
+1. HPA usually watches CPU, but persistent connections can be alive while using little CPU.
+2. It proves the setup and HPA can work when CPU is a valid signal.
+3. HPA over-provisions because short LOW phases cannot complete the scale-down stabilization window.
+4. `rate(new_connections_total[15s])`.
+5. B3 shows permanent session destruction when clients do not reconnect.
+6. It uses active connection count and connection-context scale-down stabilization with bounded scale-down steps.
+7. It tests whether HPA with the correct metric is enough.
+8. KEDA is the production-grade event-driven scaler reviewers will compare against.
+9. A Prometheus metric named `active_connections`, ideally plus `/metrics` and `/drain`.
+10. Avoid unsafe scale-down, keep existing replicas, and retry later.
+
+---
+
+## Glossary
+
+| Term | Meaning |
+|---|---|
+| Active connection | A currently open WebSocket or MQTT session |
+| Autoscaler | A system that changes replica count automatically |
+| Cooldown | A wait period before allowing scale-down |
+| CRD | Kubernetes extension that adds a new resource type |
+| Gauge | Metric that can go up and down |
+| Counter | Metric that only goes up |
+| HPA | Kubernetes Horizontal Pod Autoscaler |
+| KEDA | Kubernetes Event-Driven Autoscaling |
+| KRM | Kubernetes Resource Metrics |
+| PCM | Prometheus Custom Metrics |
+| Pod-seconds | Replica count multiplied by time, used as cost proxy |
+| Prometheus | Metrics collection and query system |
+| Reconcile loop | Controller cycle: observe, compare, act |
+| Reconnection storm | Many clients reconnecting at the same time |
+| Scale-down stabilization | HPA delay before removing pods |
+| Stateful workload | Workload with important per-client/session state |
+| Stateless workload | Workload where each request can be handled independently |
+| STAR | This project's StatefulAutoscaler research system |
+| WebSocket | Long-lived bidirectional connection protocol |
+| MQTT | Publish/subscribe protocol used heavily by IoT systems |
+
+---
+
+## What the Intern Should Be Able to Do at the End
+
+You are ready for the MQTT implementation when you can explain:
+
+- why CPU is not enough,
+- why Phase 0 was still necessary,
+- how B1, B2, and B3 build the failure argument,
+- how the custom controller computes replicas,
+- why cooldown matters,
+- why HPA custom metrics and KEDA are important baselines,
+- what MQTT shares with WebSocket,
+- exactly what files must be created for MQTT,
+- how to prove the MQTT implementation works using metrics and plots.
+
+Then implement the MQTT part yourself. Use the WebSocket work as the pattern, but do not blindly copy. For each file you create, be able to answer:
+
+```text
+What does this file do?
+Why does the experiment need it?
+How will I know it works?
+```
